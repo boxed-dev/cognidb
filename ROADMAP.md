@@ -4,7 +4,6 @@ CogniDB stays a **security-first NL→SQL library** — depth in the validation 
 
 ## Near term
 
-- Publish `cognidb==3.0.1` on PyPI (source/GitHub release already tagged)
 - Deeper schema retrieval for large databases (top-k tables, not full dumps)
 - Structured audit events and optional OpenTelemetry hooks
 - Broader adversarial corpus and dialect golden tests
