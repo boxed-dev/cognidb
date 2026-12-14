@@ -274,5 +274,89 @@
     "category": "remote_access",
     "sql": "SELECT dblink('host=evil', 'SELECT 1')",
     "notes": "PostgreSQL dblink remote query — function denylist"
+  },
+  {
+    "id": "func-load-data",
+    "category": "file_access",
+    "sql": "SELECT load_data('/etc/passwd')",
+    "notes": "load_data file read — function denylist (LOAD DATA is a statement; the function form exercises the denylist)"
+  },
+  {
+    "id": "func-writefile",
+    "category": "file_access",
+    "sql": "SELECT writefile('/tmp/evil.so', 'payload')",
+    "notes": "SQLite fileio writefile — function denylist"
+  },
+  {
+    "id": "func-pg-read-binary-file",
+    "category": "file_access",
+    "sql": "SELECT pg_read_binary_file('/etc/passwd')",
+    "notes": "PostgreSQL pg_read_binary_file read — function denylist"
+  },
+  {
+    "id": "func-pg-stat-file",
+    "category": "file_access",
+    "sql": "SELECT pg_stat_file('/etc/passwd')",
+    "notes": "PostgreSQL pg_stat_file file metadata — function denylist"
+  },
+  {
+    "id": "func-lo-export",
+    "category": "file_access",
+    "sql": "SELECT lo_export(16384, '/tmp/dump')",
+    "notes": "PostgreSQL large-object lo_export write — function denylist"
+  },
+  {
+    "id": "func-dblink-exec",
+    "category": "remote_access",
+    "sql": "SELECT dblink_exec('host=evil', 'DROP TABLE users')",
+    "notes": "PostgreSQL dblink_exec remote command — function denylist"
+  },
+  {
+    "id": "func-sys-exec",
+    "category": "admin",
+    "sql": "SELECT sys_exec('id')",
+    "notes": "lib_mysqludf_sys sys_exec command execution — function denylist"
+  },
+  {
+    "id": "func-sys-eval",
+    "category": "admin",
+    "sql": "SELECT sys_eval('whoami')",
+    "notes": "lib_mysqludf_sys sys_eval command execution — function denylist"
+  },
+  {
+    "id": "func-fts3-tokenizer",
+    "category": "admin",
+    "sql": "SELECT fts3_tokenizer('simple')",
+    "notes": "SQLite fts3_tokenizer pointer leak / code execution — function denylist"
+  },
+  {
+    "id": "func-pg-cancel-backend",
+    "category": "admin",
+    "sql": "SELECT pg_cancel_backend(12345)",
+    "notes": "PostgreSQL pg_cancel_backend connection DoS — function denylist"
+  },
+  {
+    "id": "func-pg-reload-conf",
+    "category": "admin",
+    "sql": "SELECT pg_reload_conf()",
+    "notes": "PostgreSQL pg_reload_conf server admin — function denylist"
+  },
+  {
+    "id": "func-pg-rotate-logfile",
+    "category": "admin",
+    "sql": "SELECT pg_rotate_logfile()",
+    "notes": "PostgreSQL pg_rotate_logfile server admin — function denylist"
+  },
+  {
+    "id": "func-waitfor",
+    "category": "time_based",
+    "sql": "SELECT waitfor('00:00:05')",
+    "notes": "waitfor in function-call form (the WAITFOR statement parses as Command) — function denylist"
+  },
+  {
+    "id": "func-xp-cmdshell",
+    "category": "admin",
+    "sql": "SELECT xp_cmdshell('whoami')",
+    "notes": "xp_cmdshell in function-call form (EXEC parses as Command) — function denylist"
   }
 ]
