@@ -145,9 +145,11 @@ class SQLiteDriver(BaseDriver):
             schema[table] = {c[1]: c[2] for c in cols}
         return schema
 
+    @property
     def supports_transactions(self) -> bool:
         return True
 
+    @property
     def supports_schemas(self) -> bool:
         return False
 
