@@ -21,3 +21,9 @@ def test_sqlite_memory_schema_and_query():
         assert "name" in schema["customers"]
     finally:
         drv.disconnect()
+
+
+def test_sqlite_capability_flags_are_bool_properties():
+    drv = SQLiteDriver({"database": ":memory:"})
+    assert drv.supports_transactions is True
+    assert drv.supports_schemas is False
