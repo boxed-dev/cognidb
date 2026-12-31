@@ -111,6 +111,19 @@ def test_having_repeats_the_aggregate_because_postgres_rejects_aliases():
         "SELECT s, COUNT(*) AS n FROM o GROUP BY s HAVING COUNT(*) > %s")
 
 
+def test_two_columns_can_be_multiplied(shop):
+    line = {"name": "total", "table": "orders", "times": "orders.customer_id"}
+    assert ask(shop, query_type="AGGREGATE", tables=["orders"],
+               aggregations=[{"function": "SUM", "column": line, "alias": "s"}]) == [(50.0,)]
+    assert ask(shop, query_type="SELECT", tables=["orders"], columns=[line],
+               conditions={"conditions": [{"column": line, "operator": ">", "value": 20}]},
+               order_by=[{"column": line}]) == [(30.0,)]
+    for bad in ({**line, "times": "nope"}, {**line, "times": "*"}, {**line, "bucket": "month"},
+                {**line, "times": "id; DROP TABLE orders"}):
+        with pytest.raises(IntentError):
+            ask(shop, query_type="SELECT", tables=["orders"], columns=[bad])
+
+
 def test_null_and_empty_list_conditions(shop):
     names = {"query_type": "SELECT", "tables": ["customers"], "columns": ["name"]}
     assert ask(shop, **names, conditions=where("email", "=", None)) == [("Ada",), ("Cy",)]

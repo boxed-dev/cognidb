@@ -140,6 +140,9 @@ class _IntentResolver:
         return expanded or [col]
 
     def _column(self, col: Column, *, outputs: bool = False) -> Column:
+        if col.times is not None:
+            factor = self._column(col.times)
+            return replace(self._column(replace(col, times=None)), times=factor)
         if col.name == "*" and not col.table:
             return col
         if col.table:

@@ -61,7 +61,8 @@ INTENT_JSON_CONTRACT = """Return ONLY a single JSON object (no prose, no fences,
   "limit": <int | null>,
   "offset": <int | null>
 }
-<COL>  = "col" | "table.col" | {"name": "col", "table": "t", "alias": "a", "bucket": <BUCKET>}
+<COL>  = "col" | "table.col" | {"name": "col", "table": "t", "alias": "a", "bucket": <BUCKET>,
+          "times": <COL>}
 <OP>   = "=" "!=" ">" ">=" "<" "<=" "IN" "NOT IN" "LIKE" "NOT LIKE" "ILIKE"
          "IS NULL" "IS NOT NULL" "BETWEEN"   (IN -> value is a list; BETWEEN -> [lo, hi])
 <JOIN> = "INNER" "LEFT" "RIGHT" "FULL"
@@ -73,6 +74,8 @@ Rules:
 - When the query has joins, write every column as "table.col".
 - With aggregations, put each non-aggregated column in both "columns" and "group_by".
 - Give every aggregation an alias, and use that alias in "having" and "order_by".
+- "times" multiplies by a second column: a line total is
+  {"name": "quantity", "table": "items", "times": "items.unit_price"}.
 - For text search use ILIKE with % wildcards.
 - Work out relative dates yourself from the current date and write them as literals.
 - If the schema cannot answer the question, return {"error": "<short reason>"} instead.
@@ -175,6 +178,7 @@ def _column(x: Any) -> Column:
         table=table or None,
         alias=x.get("alias") or None,
         bucket=str(bucket).lower() if bucket else None,
+        times=_column(x["times"]) if x.get("times") else None,
     )
 
 

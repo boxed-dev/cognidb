@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 from typing import Any
 
 
@@ -31,21 +32,11 @@ def link_schema(
         return dict(full_schema), "full"
 
     tokens = {_singular(t) for t in re.findall(r"\w+", natural_language.lower())}
-    scored: list[tuple[int, str]] = []
-    for name in table_names:
-        n = _singular(name.lower())
-        words = {_singular(w) for w in n.split("_")}
-        score = 10 if n in tokens else 0
-        score += sum(3 for t in tokens if len(t) > 2 and (t in n or n in t))
-        score += sum(2 for t in tokens if t in words)
-        for c in _columns(full_schema[name]):
-            cl = _singular(str(c).lower())
-            if cl in tokens:
-                score += 2
-            elif any(len(w) > 2 and w in tokens for w in cl.split("_")):
-                score += 1
-        if score:
-            scored.append((score, name))
+    scored = [
+        (score, name)
+        for name, score in zip(table_names, _scores(tokens, full_schema), strict=True)
+        if score
+    ]
 
     scored.sort(key=lambda x: (-x[0], x[1]))
     if not scored:
@@ -61,6 +52,38 @@ def link_schema(
             if other not in chosen:
                 chosen.append(other)
     return {n: full_schema[n] for n in chosen}, "linked"
+
+
+def _scores(tokens: set[str], schema: dict[str, Any]) -> list[int]:
+    """How relevant each table is: name matches weigh most, then columns."""
+    long_tokens = [t for t in tokens if len(t) > 2]
+    scores = []
+    for table, entry in schema.items():
+        name, words, columns = _index(table, tuple(map(str, _columns(entry))))
+        score = 10 if name in tokens else 0
+        score += sum(3 for t in long_tokens if t in name or name in t)
+        score += 2 * len(tokens & words)
+        for column, parts in columns:
+            if column in tokens:
+                score += 2
+            elif not tokens.isdisjoint(parts):
+                score += 1
+        scores.append(score)
+    return scores
+
+
+@lru_cache(maxsize=8192)
+def _index(
+    table: str, columns: tuple[str, ...]
+) -> tuple[str, frozenset[str], tuple[tuple[str, frozenset[str]], ...]]:
+    """A table's searchable words. Cached because schemas rarely change between questions."""
+    name = _singular(table.lower())
+    singular = [_singular(c.lower()) for c in columns]
+    return (
+        name,
+        frozenset(_singular(w) for w in name.split("_")),
+        tuple((c, frozenset(w for w in c.split("_") if len(w) > 2)) for c in singular),
+    )
 
 
 def _singular(word: str) -> str:

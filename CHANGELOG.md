@@ -60,7 +60,7 @@ Upgrading is strongly recommended if you use access control or `allow_dangerous_
 ### Added
 - Database URLs, `DATABASE_URL`, `LLM_BASE_URL`, `CogniDB(generator=...)`,
   `CogniDB(access_controller=...)`, `refresh_schema()`, and `truncated` in results.
-- Intents: `ILIKE`, distinct aggregates, and totals per year, month, day or hour.
+- Intents: `ILIKE`, distinct aggregates, products of two columns (`quantity * price`), and totals per year, month, day or hour.
 
 ### Changed
 - Unknown configuration keys are an error, and `enable_access_control` defaults to off as

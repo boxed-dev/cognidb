@@ -67,6 +67,8 @@ class Column:
     alias: str | None = None
     # Truncate a date/time column to "year" | "month" | "day" | "hour"
     bucket: str | None = None
+    # Multiply by a second column, e.g. quantity * unit_price
+    times: Column | None = None
     
     def __str__(self) -> str:
         if self.table:

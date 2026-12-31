@@ -54,7 +54,7 @@ CogniDB(config_file="cognidb.yaml")                  # see cognidb.example.yaml
 | `sql` | The statement that ran; values appear as placeholders |
 | `repaired` | The first attempt failed and the model corrected it |
 
-What it can express: filters, joins, grouping, `HAVING`, sorting, paging, distinct counts, and totals per year, month, day or hour. It does not do subqueries, window functions or self-joins.
+What it can express: filters, joins, grouping, `HAVING`, sorting, paging, distinct counts, products of two columns (`quantity * price`), and totals per year, month, day or hour. It does not do subqueries, window functions or self-joins.
 
 Teach it your vocabulary with `few_shot_examples` (see [`cognidb.example.yaml`](cognidb.example.yaml)).
 

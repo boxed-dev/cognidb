@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from ..core.exceptions import IntentError
@@ -169,6 +169,12 @@ class _Renderer:
         return f"{q}{name}{q}"
 
     def _column(self, col: Column) -> str:
+        if col.times is not None:
+            if col.bucket or col.times.bucket or col.times.times or "*" in (
+                col.name, col.times.name
+            ):
+                raise IntentRenderError("Only two plain columns can be multiplied")
+            return f"({self._column(replace(col, times=None))} * {self._column(col.times)})"
         text = f"{self._ident(col.table)}.{self._ident(col.name)}" if col.table else (
             self._ident(col.name)
         )
@@ -248,12 +254,14 @@ class _Renderer:
 
     def _labelled(self, columns: list[Column]) -> list[str]:
         """Render projected columns, naming those whose name would be lost or repeated."""
-        names = [(c.alias or c.name).lower() for c in columns if not c.bucket]
+        names = [(c.alias or c.name).lower() for c in columns if not (c.bucket or c.times)]
         items = []
         for col in columns:
             expr = self._column(col)
             alias = col.alias
-            if alias is None and col.bucket:
+            if alias is None and col.times:
+                alias = f"{col.name}_x_{col.times.name}"
+            elif alias is None and col.bucket:
                 alias = f"{col.name}_{col.bucket}"
             elif alias is None and col.table and names.count(col.name.lower()) > 1:
                 # Rows are dicts: two columns called `id` would overwrite each other.
@@ -301,7 +309,7 @@ class _Renderer:
 
     def _output_ref(self, col: Column, *, having: bool = False) -> str:
         """A name in ORDER BY/HAVING: an output alias, an aggregate call, or a column."""
-        if not col.table:
+        if not col.table and col.times is None:
             for agg in self.intent.aggregations:
                 if agg.alias and agg.alias.lower() == col.name.lower():
                     # Postgres does not accept output aliases in HAVING.
@@ -463,8 +471,8 @@ class _Renderer:
         return f"INSERT INTO {table} ({columns}) VALUES ({markers})"  # noqa: S608  # nosec B608
 
 
-def _key(col: Column) -> tuple[str, str | None]:
-    return col.name.lower(), col.bucket
+def _key(col: Column) -> tuple[str, str | None, str | None]:
+    return col.name.lower(), col.bucket, str(col.times).lower() if col.times else None
 
 
 def _non_negative_int(value: Any, label: str) -> int | None:
