@@ -1,5 +1,6 @@
-"""Intent generation path — deterministic QueryIntent → SQL (ADR 0006)."""
+"""Intent generation path — QueryIntent → deterministic SQL."""
 
-from .renderer import IntentRenderError, render_sql
+from .renderer import IntentRenderError, RenderedSQL, render_sql
+from .resolver import resolve_intent
 
-__all__ = ["render_sql", "IntentRenderError"]
+__all__ = ["render_sql", "resolve_intent", "RenderedSQL", "IntentRenderError"]

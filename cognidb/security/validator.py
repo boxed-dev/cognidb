@@ -14,11 +14,15 @@ objects and identifiers, not raw SQL, and keep their original behavior.
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from ..core.exceptions import SecurityError
 from ..core.interfaces import SecurityValidator
 from ..core.query_intent import QueryIntent
 from . import sql_guard
+
+
+_SELECT_TYPES = frozenset({"SELECT", "AGGREGATE", "COUNT", "DISTINCT"})
 
 
 class QuerySecurityValidator(SecurityValidator):
@@ -40,7 +44,7 @@ class QuerySecurityValidator(SecurityValidator):
 
     def __init__(self,
                  allowed_operations: list[str] | None = None,
-                 max_query_complexity: int = 10,
+                 max_query_complexity: int = 30,
                  allow_subqueries: bool = False,
                  dialect: str | None = None,
                  allow_multi_statement: bool = False):
@@ -80,27 +84,28 @@ class QuerySecurityValidator(SecurityValidator):
         4. No forbidden patterns in conditions
         """
         # Check query type
-        if query_intent.query_type.name not in self.allowed_operations:
-            return False, f"Query type {query_intent.query_type.name} is not allowed"
+        type_name = query_intent.query_type.name
+        # AGGREGATE/COUNT/DISTINCT all render to a SELECT statement.
+        operation = "SELECT" if type_name in _SELECT_TYPES else type_name
+        if operation not in self.allowed_operations:
+            return False, f"Query type {type_name} is not allowed"
 
         # Validate table names
         for table in query_intent.tables:
-            if not self._is_valid_identifier(table):
+            if not self._is_valid_table(table):
                 return False, f"Invalid table name: {table}"
 
         # Validate column names
         for column in query_intent.columns:
             if column.name != "*" and not self._is_valid_identifier(column.name):
                 return False, f"Invalid column name: {column.name}"
-            if column.table and not self._is_valid_identifier(column.table):
+            if column.table and not self._is_valid_table(column.table):
                 return False, f"Invalid table reference in column: {column.table}"
 
         # Check query complexity
-        complexity = self._calculate_complexity(query_intent)
-        if complexity > self.max_query_complexity:
-            return False, (
-                f"Query too complex (score: {complexity}, max: {self.max_query_complexity})"
-            )
+        within_limit, error = self.check_complexity(query_intent)
+        if not within_limit:
+            return False, error
 
         # Validate conditions
         if query_intent.conditions:
@@ -110,15 +115,24 @@ class QuerySecurityValidator(SecurityValidator):
 
         # Validate joins
         for join in query_intent.joins:
-            if not self._is_valid_identifier(join.left_table):
+            if not self._is_valid_table(join.left_table):
                 return False, f"Invalid table in join: {join.left_table}"
-            if not self._is_valid_identifier(join.right_table):
+            if not self._is_valid_table(join.right_table):
                 return False, f"Invalid table in join: {join.right_table}"
             if not self._is_valid_identifier(join.left_column):
                 return False, f"Invalid column in join: {join.left_column}"
             if not self._is_valid_identifier(join.right_column):
                 return False, f"Invalid column in join: {join.right_column}"
 
+        return True, None
+
+    def check_complexity(self, query_intent: QueryIntent) -> tuple[bool, str | None]:
+        """Check the intent's complexity score against ``max_query_complexity``."""
+        complexity = self._calculate_complexity(query_intent)
+        if complexity > self.max_query_complexity:
+            return False, (
+                f"Query too complex (score: {complexity}, max: {self.max_query_complexity})"
+            )
         return True, None
 
     def validate_native_query(self, query: str) -> tuple[bool, str | None]:
@@ -163,7 +177,7 @@ class QuerySecurityValidator(SecurityValidator):
 
         return identifier
 
-    def sanitize_value(self, value: any) -> any:
+    def sanitize_value(self, value: Any) -> Any:
         """
         Sanitize a parameter value.
 
@@ -177,14 +191,9 @@ class QuerySecurityValidator(SecurityValidator):
             return None
 
         if isinstance(value, str):
-            # Remove any SQL comment indicators
-            value = re.sub(r'--.*$', '', value, flags=re.MULTILINE)
-            value = re.sub(r'/\*.*?\*/', '', value, flags=re.DOTALL)
-
-            # Escape special characters
-            # Note: Actual escaping should be done by the database driver
-            # This is just an additional safety layer
-            value = value.replace('\x00', '')  # Remove null bytes
+            # Values are bound, never spliced into SQL, so text such as "a -- b" is
+            # data and must survive. NUL bytes are not storable in most engines.
+            value = value.replace('\x00', '')
 
         elif isinstance(value, (list, tuple)):
             # Recursively sanitize collections
@@ -196,11 +205,15 @@ class QuerySecurityValidator(SecurityValidator):
 
         return value
 
+    def _is_valid_table(self, table: str) -> bool:
+        """A table name, optionally schema-qualified."""
+        return bool(table) and all(self._is_valid_identifier(p) for p in table.split("."))
+
     def _is_valid_identifier(self, identifier: str) -> bool:
         """Check if an identifier is valid."""
         if not identifier or len(identifier) > self.MAX_IDENTIFIER_LENGTH:
             return False
-        return bool(self.VALID_IDENTIFIER_PATTERN.match(identifier))
+        return bool(self.VALID_IDENTIFIER_PATTERN.fullmatch(identifier))
 
     def _calculate_complexity(self, query_intent: QueryIntent) -> int:
         """
@@ -234,7 +247,7 @@ class QuerySecurityValidator(SecurityValidator):
 
         # Having clause adds complexity
         if query_intent.having:
-            score += 2
+            score += 1 + self._count_conditions(query_intent.having)
 
         return score
 

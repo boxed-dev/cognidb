@@ -25,27 +25,25 @@ def link_schema(
     if not enable:
         return _bounded(full_schema, max_tables)
 
-    tokens = set(re.findall(r"[a-zA-Z_][a-zA-Z0-9_]*", natural_language.lower()))
+    if len(full_schema) <= min(top_k, max_tables):
+        # Everything fits: a guess could only drop a table the question needs
+        # (e.g. "revenue by country" names neither `orders` nor `customers`).
+        return dict(full_schema), "full"
+
+    tokens = {_singular(t) for t in re.findall(r"\w+", natural_language.lower())}
     scored: list[tuple[int, str]] = []
     for name in table_names:
-        n = name.lower()
-        score = 0
-        if n in tokens:
-            score += 10
-        for t in tokens:
-            if len(t) > 2 and (t in n or n in t):
-                score += 3
-        # column name hits
-        cols = full_schema.get(name) or {}
-        if isinstance(cols, dict):
-            if _is_nested_columns(cols):
-                col_keys = (cols.get("columns") or {}).keys()
-            else:
-                col_keys = cols.keys()
-            for c in col_keys:
-                cl = str(c).lower()
-                if cl in tokens:
-                    score += 2
+        n = _singular(name.lower())
+        words = {_singular(w) for w in n.split("_")}
+        score = 10 if n in tokens else 0
+        score += sum(3 for t in tokens if len(t) > 2 and (t in n or n in t))
+        score += sum(2 for t in tokens if t in words)
+        for c in _columns(full_schema[name]):
+            cl = _singular(str(c).lower())
+            if cl in tokens:
+                score += 2
+            elif any(len(w) > 2 and w in tokens for w in cl.split("_")):
+                score += 1
         if score:
             scored.append((score, name))
 
@@ -53,9 +51,46 @@ def link_schema(
     if not scored:
         return _bounded(full_schema, max_tables)
 
-    chosen = [name for _, name in scored[:top_k]]
-    linked = {n: full_schema[n] for n in chosen if n in full_schema}
-    return linked, "linked"
+    limit = min(top_k, max_tables)
+    chosen = [name for _, name in scored[:limit]]
+    # Fill the remaining room with tables one foreign key away, so joins are possible.
+    for name in list(chosen):
+        for other in _neighbours(name, full_schema):
+            if len(chosen) >= limit:
+                break
+            if other not in chosen:
+                chosen.append(other)
+    return {n: full_schema[n] for n in chosen}, "linked"
+
+
+def _singular(word: str) -> str:
+    if word.endswith("ies") and len(word) > 4:
+        return word[:-3] + "y"
+    if word.endswith("s") and not word.endswith("ss") and len(word) > 3:
+        return word[:-1]
+    return word
+
+
+def _columns(entry: Any) -> dict[str, Any]:
+    if not isinstance(entry, dict):
+        return {}
+    return entry["columns"] if _is_nested_columns(entry) else entry
+
+
+def _references(entry: Any) -> set[str]:
+    """Tables a schema entry points at, from ``REFERENCES table(column)`` in its types."""
+    return {
+        m.group(1)
+        for column_type in _columns(entry).values()
+        if isinstance(column_type, str)
+        and (m := re.search(r"REFERENCES ([^(]+)\(", column_type))
+    }
+
+
+def _neighbours(name: str, schema: dict[str, Any]) -> list[str]:
+    outgoing = [t for t in schema if t in _references(schema[name])]
+    incoming = [t for t in schema if name in _references(schema[t])]
+    return outgoing + incoming
 
 
 def _is_nested_columns(cols: dict) -> bool:

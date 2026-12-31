@@ -29,6 +29,7 @@ class ComparisonOperator(Enum):
     NOT_IN = "NOT IN"
     LIKE = "LIKE"
     NOT_LIKE = "NOT LIKE"
+    ILIKE = "ILIKE"  # case-insensitive match on every dialect
     IS_NULL = "IS NULL"
     IS_NOT_NULL = "IS NOT NULL"
     BETWEEN = "BETWEEN"
@@ -64,6 +65,8 @@ class Column:
     name: str
     table: str | None = None
     alias: str | None = None
+    # Truncate a date/time column to "year" | "month" | "day" | "hour"
+    bucket: str | None = None
     
     def __str__(self) -> str:
         if self.table:
@@ -116,9 +119,10 @@ class Aggregation:
     function: AggregateFunction
     column: Column
     alias: str | None = None
+    distinct: bool = False
     
     def __str__(self) -> str:
-        return f"{self.function.value}({self.column})"
+        return f"{self.function.value}({'DISTINCT ' if self.distinct else ''}{self.column})"
 
 
 @dataclass
@@ -169,7 +173,7 @@ class QueryIntent:
                 raise ValueError("INSERT intent requires values")
             return
 
-        if self.query_type == QueryType.SELECT and not self.columns:
+        if self.query_type == QueryType.SELECT and not self.columns and not self.aggregations:
             # Default to all columns if none specified
             self.columns = [Column("*")]
         
@@ -177,14 +181,15 @@ class QueryIntent:
             # Check if all columns are aggregated
             non_aggregated = [
                 col for col in self.columns 
-                if not any(agg.column.name == col.name for agg in self.aggregations)
+                if col.name != "*"
+                and not any(agg.column.name == col.name for agg in self.aggregations)
             ]
             if non_aggregated:
                 raise ValueError(
                     "Non-aggregated columns must be in GROUP BY clause"
                 )
         
-        if self.having and not self.group_by:
+        if self.having and self.having.conditions and not self.group_by:
             raise ValueError("HAVING clause requires GROUP BY")
     
     def add_column(self, column: str | Column):

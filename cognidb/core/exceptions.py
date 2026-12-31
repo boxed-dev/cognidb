@@ -25,6 +25,14 @@ class TranslationError(CogniDBError):
     pass
 
 
+class IntentError(TranslationError):
+    """The model answered, but its query intent cannot be used as given.
+
+    The message is safe to send back to the model for a repair attempt.
+    """
+    pass
+
+
 class ExecutionError(CogniDBError):
     """Raised when query execution fails."""
     pass

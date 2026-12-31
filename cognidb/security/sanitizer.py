@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
-import html
 import re
+import unicodedata
+
+# Control, format, private-use, surrogate and unassigned characters.
+_HIDDEN = frozenset({"Cc", "Cf", "Co", "Cs", "Cn"})
+# Zero-width (non-)joiners are ordinary spelling in Indic and Persian text.
+_JOINERS = "\u200c\u200d"
 
 
 class InputSanitizer:
@@ -16,23 +21,28 @@ class InputSanitizer:
     renderer/driver (see the intent renderer). String escaping is a driver concern.
     """
 
-    # Characters allowed in natural language queries
-    ALLOWED_NL_CHARS = re.compile(r'[^a-zA-Z0-9\s\-_.,!?\'"\(\)%$#@]')
-
-    MAX_NATURAL_LANGUAGE_LENGTH = 500
+    MAX_NATURAL_LANGUAGE_LENGTH = 2000
     MAX_IDENTIFIER_LENGTH = 64
 
     @staticmethod
     def sanitize_natural_language(query: str) -> str:
-        """Sanitize a natural-language query before it is sent to the LLM."""
+        """Normalize a question before it is sent to the LLM.
+
+        Control and invisible formatting characters are dropped and whitespace is
+        collapsed. Everything else is kept: ``>``, ``&``, accents and non-Latin
+        scripts carry meaning, and stripping them silently changed the question.
+        """
         if not query:
             return ""
 
-        query = query[: InputSanitizer.MAX_NATURAL_LANGUAGE_LENGTH]
-        query = InputSanitizer.ALLOWED_NL_CHARS.sub(" ", query)
+        query = unicodedata.normalize("NFC", query)
+        query = "".join(
+            " " if ch.isspace() else ch
+            for ch in query
+            if ch.isspace() or ch in _JOINERS or unicodedata.category(ch) not in _HIDDEN
+        )
         query = " ".join(query.split())
-        query = html.escape(query, quote=False)
-        return query.strip()
+        return query[: InputSanitizer.MAX_NATURAL_LANGUAGE_LENGTH].strip()
 
     @staticmethod
     def sanitize_identifier(identifier: str) -> str:

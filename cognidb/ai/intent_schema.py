@@ -34,34 +34,43 @@ _READ_TYPES: frozenset[str] = frozenset({"SELECT", "AGGREGATE", "COUNT", "DISTIN
 
 # Compact spec embedded in the generation prompt. Kept terse on purpose: the model
 # only needs the shape and the allowed enum tokens.
-INTENT_JSON_CONTRACT = """Return ONLY a single JSON object (no prose, no fences) with this shape:
+INTENT_JSON_CONTRACT = """Return ONLY a single JSON object (no prose, no fences, no comments) with this shape:
 {
-  "query_type": "SELECT" | "AGGREGATE" | "COUNT" | "DISTINCT",   // required
-  "tables": ["table_name", ...],                                 // required, >= 1
-  "columns": [ "col" | {"name": "col", "table": "t"?, "alias": "a"?}, ... ],
+  "query_type": "SELECT" | "AGGREGATE" | "COUNT" | "DISTINCT",
+  "tables": ["table_name", ...],
+  "columns": [ <COL>, ... ],
   "distinct": false,
-  "conditions": {                                                // optional WHERE, may nest
+  "conditions": {
     "operator": "AND" | "OR",
     "conditions": [
-      {"column": "col", "operator": <OP>, "value": <literal>},
+      {"column": <COL>, "operator": <OP>, "value": <literal>},
       { ...nested group with its own operator/conditions... }
     ]
   },
   "joins": [ {"join_type": <JOIN>, "left_table": "a", "right_table": "b",
               "left_column": "x", "right_column": "y"} ],
-  "aggregations": [ {"function": <AGG>, "column": "col", "alias": "a"?} ],
-  "group_by": [ "col" ],
+  "aggregations": [ {"function": <AGG>, "column": <COL>, "alias": "a", "distinct": false} ],
+  "group_by": [ <COL> ],
   "having": { ...same shape as conditions... },
-  "order_by": [ {"column": "col", "ascending": true} ],
+  "order_by": [ {"column": <COL>, "ascending": true} ],
   "limit": <int | null>,
   "offset": <int | null>
 }
-<OP>   = "=" "!=" ">" ">=" "<" "<=" "IN" "NOT IN" "LIKE" "NOT LIKE"
+<COL>  = "col" | "table.col" | {"name": "col", "table": "t", "alias": "a", "bucket": <BUCKET>}
+<OP>   = "=" "!=" ">" ">=" "<" "<=" "IN" "NOT IN" "LIKE" "NOT LIKE" "ILIKE"
          "IS NULL" "IS NOT NULL" "BETWEEN"   (IN -> value is a list; BETWEEN -> [lo, hi])
 <JOIN> = "INNER" "LEFT" "RIGHT" "FULL"
 <AGG>  = "SUM" "AVG" "COUNT" "MIN" "MAX" "GROUP_CONCAT"
-Rules: only reference tables/columns that exist in the schema. Put every user-supplied
-literal in a "value" field (it becomes a bound parameter) -- never build raw SQL."""
+<BUCKET> = "year" "month" "day" "hour"   (truncates a date column, e.g. for totals per month)
+Rules:
+- "query_type" and "tables" are required; leave out any other key you do not need.
+- Only reference tables/columns that exist in the schema.
+- When the query has joins, write every column as "table.col".
+- With aggregations, put each non-aggregated column in both "columns" and "group_by".
+- Give every aggregation an alias, and use that alias in "having" and "order_by".
+- For text search use ILIKE with % wildcards.
+- Work out relative dates yourself from the current date and write them as literals.
+- Put every literal in a "value" field (it becomes a bound parameter) -- never build raw SQL."""  # noqa: E501
 
 
 def intent_from_json(text: str) -> QueryIntent:
@@ -73,6 +82,8 @@ def intent_from_dict(data: Any) -> QueryIntent:
     """Deserialize a JSON-intent dict into a QueryIntent, fail-closed on anything off."""
     if not isinstance(data, dict):
         raise ValueError("intent must be a JSON object")
+    if isinstance(data.get("error"), str):
+        raise ValueError(f"the model could not answer: {data['error']}")
 
     raw_type = data.get("query_type")
     if raw_type is None:
@@ -86,19 +97,19 @@ def intent_from_dict(data: Any) -> QueryIntent:
     try:
         query_type = QueryType[type_name]
         tables = data.get("tables") or []
-        if not isinstance(tables, list):
-            raise ValueError("'tables' must be a list")
+        if not isinstance(tables, list) or not all(isinstance(t, str) for t in tables):
+            raise ValueError("'tables' must be a list of names")
 
-        columns = [_column(c) for c in data.get("columns", [])]
+        columns = [_column(c) for c in _items(data, "columns")]
         conditions = _group(data["conditions"]) if data.get("conditions") else None
         having = _group(data["having"]) if data.get("having") else None
-        aggregations = [_aggregation(a) for a in data.get("aggregations", [])]
-        group_by = [_column(c) for c in data.get("group_by", [])]
-        order_by = [_order(o) for o in data.get("order_by", [])]
-        joins = [_join(j) for j in data.get("joins", [])]
+        aggregations = [_aggregation(a) for a in _items(data, "aggregations")]
+        group_by = [_column(c) for c in _items(data, "group_by")]
+        order_by = [_order(o) for o in _items(data, "order_by")]
+        joins = [_join(j) for j in _items(data, "joins")]
         limit = _int_or_none(data.get("limit"))
         offset = _int_or_none(data.get("offset"))
-        distinct = bool(data.get("distinct", False))
+        distinct = data.get("distinct") is True
     except (KeyError, TypeError, ValueError) as e:
         raise ValueError(f"invalid intent JSON: {e}") from e
 
@@ -120,29 +131,45 @@ def intent_from_dict(data: Any) -> QueryIntent:
     )
 
 
+def _items(data: dict[str, Any], key: str) -> list[Any]:
+    value = data.get(key)
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError(f"'{key}' must be a list")
+    return value
+
+
 def _loads(text: str) -> Any:
-    """json.loads, tolerating a ```json ... ``` fence around the object."""
-    s = text.strip()
-    if s.startswith("```"):
-        s = s.split("```", 2)[1] if s.count("```") >= 2 else s.strip("`")
-        if s.lstrip().lower().startswith("json"):
-            s = s.lstrip()[4:]
-        s = s.strip()
+    """Decode the JSON object in a reply, tolerating fences or prose around it."""
+    start = text.find("{")
+    if start < 0:
+        raise ValueError("intent is not valid JSON: no object found")
     try:
-        return json.loads(s)
+        return json.JSONDecoder().raw_decode(text, start)[0]
     except json.JSONDecodeError as e:
         raise ValueError(f"intent is not valid JSON: {e}") from e
 
 
 def _column(x: Any) -> Column:
     if isinstance(x, str):
-        return Column(x)
-    if isinstance(x, dict):
-        name = x.get("name")
-        if not isinstance(name, str) or not name:
-            raise ValueError("column requires a non-empty string 'name'")
-        return Column(name=name, table=x.get("table"), alias=x.get("alias"))
-    raise ValueError(f"column must be a string or object, got {type(x).__name__}")
+        x = {"name": x}
+    if not isinstance(x, dict):
+        raise ValueError(f"column must be a string or object, got {type(x).__name__}")
+    name, table = x.get("name"), x.get("table")
+    if not isinstance(name, str) or not name:
+        raise ValueError("column requires a non-empty string 'name'")
+    if table is not None and not isinstance(table, str):
+        raise ValueError("column 'table' must be a string")
+    if not table and "." in name and "(" not in name:
+        table, _, name = name.rpartition(".")
+    bucket = x.get("bucket")
+    return Column(
+        name=name,
+        table=table or None,
+        alias=x.get("alias") or None,
+        bucket=str(bucket).lower() if bucket else None,
+    )
 
 
 def _group(d: Any) -> ConditionGroup:
@@ -173,7 +200,12 @@ def _aggregation(d: Any) -> Aggregation:
     if not isinstance(d, dict):
         raise ValueError("aggregation must be an object")
     fn = AggregateFunction(str(d["function"]).upper())
-    return Aggregation(fn, _column(d["column"]), alias=d.get("alias"))
+    return Aggregation(
+        fn,
+        _column(d.get("column") or "*"),
+        alias=d.get("alias") or None,
+        distinct=d.get("distinct") is True,
+    )
 
 
 def _join(d: Any) -> JoinCondition:
@@ -196,4 +228,8 @@ def _order(d: Any) -> OrderBy:
 
 
 def _int_or_none(v: Any) -> int | None:
-    return None if v is None else int(v)
+    if v is None:
+        return None
+    if isinstance(v, bool) or int(v) != float(v):
+        raise ValueError(f"expected a whole number, got {v!r}")
+    return int(v)

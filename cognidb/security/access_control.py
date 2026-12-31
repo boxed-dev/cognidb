@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Any
@@ -21,11 +22,30 @@ class Permission(Enum):
     EXECUTE = auto()
 
 
+def _match(name: str, entries: Iterable[str]) -> str | None:
+    """Find the permission entry covering ``name``, reading entries like SQL names.
+
+    ``name`` is the resolved identifier (lowercase unless it is case-sensitive in
+    the engine). An entry matches exactly, or the way an unquoted SQL identifier
+    would: ``Customers`` covers ``customers``. It never works the other way, so
+    ``users`` does not cover a separate, quoted ``"Users"`` table.
+    """
+    found = None
+    for entry in entries:
+        if entry == name:
+            return entry
+        if entry.lower() == name:
+            found = entry
+    return found
+
+
 @dataclass
 class TablePermissions:
     """Permissions for a specific table."""
     table_name: str
-    allowed_operations: set[Permission] = field(default_factory=set)
+    allowed_operations: set[Permission] = field(
+        default_factory=lambda: {Permission.SELECT}
+    )
     allowed_columns: set[str] | None = None  # None means all columns
     row_filter: str | None = None  # SQL condition for row-level security
     
@@ -33,7 +53,7 @@ class TablePermissions:
         """Check if column access is allowed."""
         if self.allowed_columns is None:
             return True
-        return column in self.allowed_columns
+        return _match(column, self.allowed_columns) is not None
     
     def can_perform_operation(self, operation: Permission) -> bool:
         """Check if operation is allowed."""
@@ -54,32 +74,34 @@ class UserPermissions:
     def add_table_permission(self, table_perm: TablePermissions):
         """Add permissions for a table."""
         self.table_permissions[table_perm.table_name] = table_perm
+
+    def permissions_for(self, table: str) -> TablePermissions | None:
+        """The table's permission entry, if any (see ``_match`` for naming rules)."""
+        entry = _match(table, self.table_permissions)
+        return None if entry is None else self.table_permissions[entry]
     
     def can_access_table(self, table: str) -> bool:
         """Check if user can access table."""
         if self.is_admin:
             return True
-        return table in self.table_permissions
+        return self.permissions_for(table) is not None
     
     def can_perform_operation_on_table(self, table: str, operation: Permission) -> bool:
         """Check if user can perform operation on table."""
         if self.is_admin:
             return True
-        if table not in self.table_permissions:
-            return False
-        return self.table_permissions[table].can_perform_operation(operation)
+        table_perm = self.permissions_for(table)
+        return table_perm is not None and table_perm.can_perform_operation(operation)
 
 
 class AccessController:
     """
     Controls access to database resources.
     
-    Implements:
-    - Table-level permissions
-    - Column-level permissions
-    - Row-level security
-    - Operation restrictions
-    - Resource limits
+    Enforced by the pipeline: table, column and operation permissions, and the
+    per-query row limit. Not enforced: ``row_filter`` (a query touching such a
+    table is refused; use database row-level security) and ``max_execution_time``
+    (set the driver's ``query_timeout``).
     """
     
     def __init__(self):
@@ -131,8 +153,8 @@ class AccessController:
         if permissions.is_admin:
             return
 
-        if table in permissions.table_permissions:
-            table_perm = permissions.table_permissions[table]
+        table_perm = permissions.permissions_for(table)
+        if table_perm is not None:
             for column in columns:
                 if column == "*" and table_perm.allowed_columns is not None:
                     raise SecurityError(
@@ -169,10 +191,35 @@ class AccessController:
         if permissions.is_admin:
             return None
         
-        if table in permissions.table_permissions:
-            return permissions.table_permissions[table].row_filter
-        
-        return None
+        table_perm = permissions.permissions_for(table)
+        return table_perm.row_filter if table_perm else None
+
+    def visible_schema(self, user_id: str, schema: Mapping[str, Any]) -> dict[str, Any]:
+        """The part of ``schema`` this user may read.
+
+        Used as the model's context, so it neither learns about hidden tables nor
+        wastes its answer on a query that would be denied.
+        """
+        permissions = self.get_user_permissions(user_id)
+        if permissions.is_admin:
+            return dict(schema)
+        visible: dict[str, Any] = {}
+        for table, columns in schema.items():
+            table_perm = permissions.permissions_for(table) or permissions.permissions_for(
+                table.lower()
+            )
+            if table_perm is None:
+                continue
+            nested = columns.get("columns")
+            source = nested if isinstance(nested, Mapping) else columns
+            kept = {
+                name: value
+                for name, value in source.items()
+                if table_perm.can_access_column(name)
+                or table_perm.can_access_column(name.lower())
+            }
+            visible[table] = {**columns, "columns": kept} if source is nested else kept
+        return visible
     
     def get_resource_limits(self, user_id: str) -> dict[str, int]:
         """Get resource limits for user."""
@@ -224,7 +271,7 @@ class AccessController:
         
         for table, perms in table_permissions_dict.items():
             operations = {
-                Permission[op] for op in perms.get('operations', ['SELECT'])
+                Permission[op.upper()] for op in perms.get('operations', ['SELECT'])
             }
             
             table_perm = TablePermissions(
