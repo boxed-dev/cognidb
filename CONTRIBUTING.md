@@ -14,6 +14,9 @@ pip install -e ".[dev]"
 pytest
 ```
 
+To include the database tests, point `COGNIDB_PG_URL` and `COGNIDB_MYSQL_URL` at throwaway
+databases, e.g. `postgresql://postgres:postgres@localhost:5432/cognidb`.
+
 ## Guidelines
 
 1. Prefer small, focused PRs.
@@ -25,9 +28,8 @@ pytest
 
 - More security regression tests
 - Docs/examples for PostgreSQL and MySQL
-- SQLite driver for local demos
 - CI improvements
 
 ## Releasing
 
-Maintainers: bump version in `pyproject.toml` and `cognidb/__init__.py`, update `CHANGELOG.md`, tag `vX.Y.Z`, then `python -m build && twine check dist/*` and upload with a PyPI API token.
+Maintainers: bump `__version__` in `cognidb/__init__.py` (the only place), update `CHANGELOG.md`, and publish a GitHub Release tagged `vX.Y.Z`. The publish workflow builds it and uploads to PyPI.

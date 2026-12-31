@@ -1,5 +1,78 @@
 # Changelog
 
+## 4.1.0
+
+Security fixes, and the first release in which the `CogniDB` client works out of the box.
+Upgrading is strongly recommended if you use access control or `allow_dangerous_sql`.
+
+### Security
+- **Column permissions could be bypassed** in raw SQL (`free_form` mode or `sql_override`).
+  The guard kept one list of aliases for the whole statement, so a column read through a
+  reused alias was checked against the wrong table. Columns are now resolved per query
+  scope. Also closed: aliases that rename columns, aliases over a group of joins, whole-row
+  references, `NATURAL`/`USING` joins, functions that run SQL from a string, and SQL hidden
+  in comments that MySQL executes.
+- **Intent mode could run raw model-written SQL.** When a query failed, the repair attempt
+  fell back to free-form SQL without `allow_dangerous_sql`. Repairs now stay in intent mode.
+- **Per-table operations are enforced.** In write mode, a "read-only" user could delete.
+- **`row_filter` is refused instead of ignored.** It never filtered anything.
+- `max_rows_per_query` and `max_query_complexity` are enforced (default complexity is now 30).
+- Read mode also makes the database session read-only, and refuses row locks and functions
+  that change state. With access control on, functions CogniDB does not know are refused.
+- The configured provider's API key, schema and question are no longer sent to OpenAI as a
+  fallback when another provider fails.
+- `validate_table_name("users;--")` no longer returns `True`.
+- The audit log is created readable by its owner only.
+
+### Fixed: client and configuration
+- `CogniDB(database={...})`, `create_cognidb(...)` and environment-only configuration failed.
+- With default settings every query was denied, because access control was on with no users.
+- Any PostgreSQL or MySQL index made every question fail.
+- `repair_budget`, schema-linking options, `allow_multi_statement` and the TLS file settings
+  were dropped when read from a file. MySQL defaulted to port 5432.
+- A misspelled SQLite path created an empty database. It is now an error.
+- Importing the package reconfigured the application's logging.
+
+### Fixed: answers
+- Questions lost characters such as `>`, `&`, accents and all non-Latin scripts.
+- Joins failed when the model listed both tables, which it usually does.
+- "Count distinct" returned the plain count.
+- `= NULL`, empty `IN` lists, `OFFSET` without `LIMIT`, column aliases, reserved words,
+  mixed-case PostgreSQL names, and `HAVING` or `GROUP_CONCAT` on PostgreSQL.
+- Same-named columns from two tables overwrote each other in the result.
+- The model is told today's date, foreign keys, and only the tables the user may read.
+
+### Fixed: databases
+- MySQL: every query with a value was rejected; login to a default MySQL 8 server failed;
+  `ssl_ca_cert` raised an error; later reads kept returning old data; a truncated result
+  broke the next query.
+- PostgreSQL: connections stayed "idle in transaction" and were dropped after 60 seconds;
+  a dropped connection failed the next query; keys were invisible to read-only roles.
+- `transaction()` did not roll back, and sharing a driver between threads mixed up results.
+
+### Fixed: models
+- Anthropic: requests were rejected (`system` and `temperature`).
+- OpenAI: current models reject `max_tokens` and `temperature`; they are no longer sent.
+- Anthropic and local models needed the `openai` package.
+- Responses are cached, cost limits use current prices, and corrupt usage files are reported.
+- Vault secrets came back wrapped, and numeric AWS secrets became numbers.
+
+### Added
+- Database URLs, `DATABASE_URL`, `LLM_BASE_URL`, `CogniDB(generator=...)`,
+  `CogniDB(access_controller=...)`, `refresh_schema()`, and `truncated` in results.
+- Intents: `ILIKE`, distinct aggregates, and totals per year, month, day or hour.
+
+### Changed
+- Unknown configuration keys are an error, and `enable_access_control` defaults to off as
+  documented. Passing an `access_controller` turns it on.
+- A count from an intent is returned as `count` on every database (it was `COUNT(*)` or
+  `count`, depending on the engine).
+- Default models are `gpt-6-sol` and `claude-opus-5-6`; `temperature` is unset.
+- Options that never did anything (`encrypt_logs`, `encrypt_cache`, `allowed_ip_ranges`, ...)
+  now log a warning when switched on. Cache providers other than `in_memory` are refused.
+- Each driver uses one connection; `pool_size` has no effect.
+- Requires `sqlglot>=26,<31`, `openai>=1.56`, `anthropic>=0.42`.
+
 ## 4.0.0 — security foundations (breaking)
 
 A ground-up hardening of the security core. The regex/`sqlparse` checks are

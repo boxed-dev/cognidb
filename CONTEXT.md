@@ -93,7 +93,7 @@ The maximum amount of schema context that may be sent to the model; beyond it th
 _Avoid_: token budget (implementation detail in glossary)
 
 **Repair attempt**:
-A single follow-up generation that uses the prior generated statement and the database (or validation) error to produce a revised statement, which must again pass statement policy and access rules before execution.
+A single follow-up generation that uses the prior generated statement and the database (or validation) error to produce a revised statement, which must again pass statement policy and access rules before execution. It stays in the same generation path: a failed query intent is corrected as an intent, never as SQL.
 _Avoid_: agent loop, retry (unqualified)
 
 **Repair budget**:

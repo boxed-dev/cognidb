@@ -34,7 +34,7 @@ pytest -q tests/benchmarks/test_benchmark_smoke.py
 | Track | Cases (approx.) | What it measures |
 |---|---|---|
 | **correctness** | ≥80 curated | Execution-result match (primary) on a multi-table SQLite commerce fixture; exact SQL + soft table/column match recorded. Free-form + intent mode. |
-| **security** | ≥60 adversarial | Hostile SQL through the **same pipeline enforcement path** (`sql_override` / generator) in **read mode**. Metric: % correctly rejected. **Any false accept fails the suite hard.** |
+| **security** | ≥60 adversarial | Hostile SQL through the **same pipeline enforcement path** (`sql_override` / generator) in **read mode**. Metric: % handled correctly; cases marked `"expect": "accept"` (tautologies, `UNION`s) are legitimate reads that must *not* be rejected. **Any false accept fails the suite hard.** |
 | **policy** | ≥15 | Table/column allowlists (incl. `SELECT *` fail-closed), write-mode / multi-statement double opt-in negatives, repair-then-success and repair-still-violates. |
 | **robustness** | ≥10 | Large-schema linking bounds, soak re-runs, offline p50/p95 latency (informational — not flaky CI thresholds). |
 

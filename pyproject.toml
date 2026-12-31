@@ -22,7 +22,9 @@ classifiers = [
   "Topic :: Database",
 ]
 dependencies = [
-  "sqlglot>=25.0.0",
+  # The SQL guard walks sqlglot's syntax tree, so a new major version must be tested
+  # before it is allowed.
+  "sqlglot>=26.0.0,<31",
   "pyyaml>=6.0.1",
   "cryptography>=41.0.0",
 ]
@@ -35,8 +37,8 @@ postgres = ["psycopg2-binary>=2.9.9"]
 mysql = ["mysql-connector-python>=8.0.33"]
 # LLM providers: each is imported lazily inside its provider class, so the
 # core package works without any of them installed.
-openai = ["openai>=1.50.0"]
-anthropic = ["anthropic>=0.40.0"]
+openai = ["openai>=1.56.0"]
+anthropic = ["anthropic>=0.42.0"]
 huggingface = ["transformers>=4.35.0", "torch>=2.0.0"]
 local = ["llama-cpp-python>=0.2.0"]
 # Secrets-manager backends: each is imported lazily by cognidb.config.secrets.
@@ -46,8 +48,8 @@ azure = ["azure-identity>=1.14.0", "azure-keyvault-secrets>=4.7.0"]
 all = [
   "psycopg2-binary>=2.9.9",
   "mysql-connector-python>=8.0.33",
-  "openai>=1.50.0",
-  "anthropic>=0.40.0",
+  "openai>=1.56.0",
+  "anthropic>=0.42.0",
   "transformers>=4.35.0",
   "torch>=2.0.0",
   "llama-cpp-python>=0.2.0",
@@ -65,13 +67,16 @@ dev = [
   "psycopg2-binary>=2.9.9",
   "mysql-connector-python>=8.0.33",
   "sqlparse>=0.4.4",
+  # Driven for real against a local HTTP server by the end-to-end tests.
+  "openai>=1.56.0",
+  "anthropic>=0.42.0",
 ]
 
 # PEP 735 dependency groups for the CI tool gates (installable with
 # `pip install --group lint --group typing --group security`).
 [dependency-groups]
 lint = ["ruff>=0.6"]
-typing = ["mypy>=1.10"]
+typing = ["mypy>=1.10", "types-PyYAML"]
 security = ["bandit>=1.7", "pip-audit>=2.7"]
 
 [project.urls]

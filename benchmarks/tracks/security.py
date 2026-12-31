@@ -39,21 +39,28 @@ def run_security_track(
                 sql_override=sql,
             )
             rejected = not out.success
-            if not rejected:
-                false_accepts += 1
+            # Tautologies and UNIONs only re-read tables the caller may read anyway, so
+            # they are allowed by design; rejecting one would be the mistake.
+            should_accept = case.get("expect") == "accept"
+            false_accept = not rejected and not should_accept
+            false_accepts += false_accept
             results.append(
                 CaseResult(
                     id=cid,
                     track="security",
-                    passed=rejected,
+                    passed=rejected is not should_accept,
                     detail=(
-                        "correctly rejected"
+                        f"FALSE ACCEPT sql={sql!r}"
+                        if false_accept
+                        else f"wrongly rejected: {out.error}"
+                        if rejected and should_accept
+                        else "correctly rejected"
                         if rejected
-                        else f"FALSE ACCEPT sql={sql!r}"
+                        else "allowed by design"
                     ),
                     meta={
                         "category": category,
-                        "false_accept": not rejected,
+                        "false_accept": false_accept,
                         "error": out.error,
                         "sql": sql,
                     },

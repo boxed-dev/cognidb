@@ -6,7 +6,7 @@ CogniDB is designed to keep LLM-generated SQL on a constrained path.
 
 - Prompt injection influencing SQL generation
 - Classic SQL injection patterns in generated/native queries
-- Destructive statements (DROP/DELETE/UPDATE/UPDATE/INSERT/…)
+- Destructive statements (DROP/DELETE/UPDATE/INSERT/…)
 - Over-broad data access without table/column ACLs
 
 Full write-up (assets, mitigations, honest non-goals): [docs/threat-model.md](docs/threat-model.md).
@@ -19,14 +19,20 @@ Full write-up (assets, mitigations, honest non-goals): [docs/threat-model.md](do
   data-modifying CTEs, DDL/admin (`DROP`/`CREATE`/`ALTER`/`TRUNCATE`/`GRANT`/`PRAGMA`/
   `ATTACH`/`COPY`/`VACUUM`), multiple statements, and a denylist of dangerous functions
   (`load_file`, `pg_read_file`, `readfile`, `load_extension`, `pg_sleep`, `sleep`,
-  `benchmark`, `dblink`, …). It **fails closed** on any parse error.
+  `benchmark`, `dblink`, `query_to_xml`, `set_config`, …), row locks in read mode, and
+  comments that a database might execute. It **fails closed** on any parse error.
 - **Parameter binding**: in intent mode every value is a bound parameter; nothing is
   interpolated into SQL. Identifiers are validated against a strict pattern. Free-form
   raw LLM SQL is opt-in (`allow_dangerous_sql=True`).
 - **Statement policy**: read mode default; write mode opt-in for DML; DDL always rejected.
 - **Fail-closed access control**: optional table/column allowlists checked against the exact
   tables the AST resolves (comma-joins, schema-qualified, and quoted identifiers included).
-  When enabled without a user identity, the query is **denied**, never skipped.
+  When enabled without a user identity, the query is **denied**, never skipped. Columns are
+  resolved per query scope; one that could come from several tables must be allowed in all of
+  them. Operations are checked per table, and functions CogniDB does not know are refused.
+- **Not enforced**: `row_filter` (such a table is refused; use row-level security) and
+  `max_execution_time` (use `query_timeout`).
+- **Read-only session**: the `CogniDB` client opens read-only database sessions in read mode.
 - Audit logging hooks; drivers use streaming row caps, statement timeouts, verified TLS,
   and non-leaking error messages.
 - Adversarial SQL corpus (`tests/security/corpus/`) — payloads must fail closed, enforced in CI.
