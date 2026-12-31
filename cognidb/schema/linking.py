@@ -50,8 +50,8 @@ def link_schema(
         for name in list(chosen):
             outgoing = [t for t in full_schema if t in references[name]]
             incoming = [t for t in full_schema if name in references[t]]
-            chosen += [t for t in outgoing + incoming if t not in chosen]
-        chosen = chosen[:limit]
+            chosen += outgoing + incoming
+        chosen = list(dict.fromkeys(chosen))[:limit]
     return {n: full_schema[n] for n in chosen}, "linked"
 
 

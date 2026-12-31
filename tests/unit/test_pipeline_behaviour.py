@@ -161,3 +161,12 @@ def test_small_schema_is_sent_whole_and_large_one_follows_foreign_keys():
         "customers": {"id": "int"}, "orders": {"customer_id": "int REFERENCES customers(id)"}}
     linked, strategy = link_schema("top customers", large)
     assert strategy == "linked" and {"customers", "orders"} <= set(linked)
+
+
+def test_tables_that_reference_each_other_take_one_place_each():
+    schema = {f"noise_{i}": {"z": "int"} for i in range(9)} | {
+        "teams": {"lead": "int REFERENCES people(id)"},
+        "people": {"team": "int REFERENCES teams(id)", "desk": "int REFERENCES desks(id)"},
+        "desks": {"id": "int"}}
+    linked, _ = link_schema("list the people", schema, top_k=3)
+    assert list(linked) == ["people", "teams", "desks"]
