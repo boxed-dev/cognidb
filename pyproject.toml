@@ -9,7 +9,7 @@ description = "Secure Natural Language Database Interface"
 readme = "Readme.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
-authors = [{ name = "Rishabh Kumar", email = "114806498+boxed-dev@users.noreply.github.com" }]
+authors = [{ name = "Rishabh Kumar" }]
 keywords = ["database", "sql", "nl2sql", "llm", "security", "nlp"]
 classifiers = [
   "Development Status :: 4 - Beta",
