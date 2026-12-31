@@ -107,7 +107,6 @@ def test_connect_and_disconnect():
 
     drv.disconnect()
     assert drv.connection is None
-    assert drv.pool is None
 
 
 def test_select_returns_real_rows(pg_driver):

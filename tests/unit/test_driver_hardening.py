@@ -236,6 +236,7 @@ def test_postgres_non_select_uses_client_cursor():
     conn = MagicMock()
     conn.closed = False
     cursor = MagicMock()
+    cursor.description = None  # DBAPI: a statement that returns no rows
     cursor.rowcount = 3
     conn.cursor.return_value = cursor
     drv.connection = conn
@@ -268,7 +269,7 @@ def test_postgres_error_message_is_generic():
 # --------------------------------------------------------------------------- #
 
 
-def test_mysql_pool_config_ssl_verify_identity():
+def test_mysql_config_ssl_verify_identity():
     drv = MySQLDriver(
         {
             "host": "h",
@@ -277,17 +278,19 @@ def test_mysql_pool_config_ssl_verify_identity():
             "ssl_ca_cert": "/etc/ssl/ca.pem",
         }
     )
-    cfg = drv._pool_config()
+    cfg = drv._connection_config()
 
     assert cfg["ssl_disabled"] is False
     assert cfg["ssl_verify_cert"] is True
     assert cfg["ssl_verify_identity"] is True
-    assert cfg["ca"] == "/etc/ssl/ca.pem"
+    assert cfg["ssl_ca"] == "/etc/ssl/ca.pem"
+    # Every key must be one the connector accepts (`ca=` used to raise).
+    assert set(cfg) <= set(mysql.connector.constants.DEFAULT_CONFIGURATION)
 
 
-def test_mysql_pool_config_ssl_disabled_when_off():
+def test_mysql_config_without_ssl_does_not_verify():
     drv = MySQLDriver({"host": "h", "database": "d"})
-    cfg = drv._pool_config()
+    cfg = drv._connection_config()
     assert "ssl_verify_identity" not in cfg
 
 
@@ -308,7 +311,7 @@ def test_mysql_select_uses_unbuffered_cursor_and_caps():
     drv, conn = _mysql_mock_driver(cap=5)
     cursor = MagicMock()
     cursor.description = [("x",)]
-    cursor.fetchmany.return_value = [{"x": i} for i in range(6)]
+    cursor.fetchmany.side_effect = [[(i,) for i in range(6)], []]
     conn.cursor.return_value = cursor
 
     rows = drv._execute_with_timeout("SELECT x FROM t")
@@ -316,9 +319,10 @@ def test_mysql_select_uses_unbuffered_cursor_and_caps():
     assert len(rows) == 5
     _, kwargs = conn.cursor.call_args
     assert kwargs.get("buffered") is False, "expected an unbuffered (streaming) cursor"
-    cursor.fetchmany.assert_called_once_with(6)
+    assert cursor.fetchmany.call_args_list[0].args == (6,)
     # MAX_EXECUTION_TIME (ms) session setting applied.
     joined = " ".join(str(c.args[0]) for c in conn.cmd_query.call_args_list)
+    assert "SQL_SELECT_LIMIT=6" in joined
     assert "MAX_EXECUTION_TIME=7000" in joined
 
 

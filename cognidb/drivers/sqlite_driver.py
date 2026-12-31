@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-import threading
 import time
 from pathlib import Path
 from typing import Any
 
 from ..core.exceptions import ConnectionError, ExecutionError
-from .base_driver import BaseDriver
+from .base_driver import BaseDriver, build_rows
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +28,6 @@ class SQLiteDriver(BaseDriver):
             or config.get("host")
             or ":memory:"
         )
-        self.connection: sqlite3.Connection | None = None
 
     def connect(self) -> None:
         try:
@@ -40,7 +38,8 @@ class SQLiteDriver(BaseDriver):
                 check_same_thread=False,
                 timeout=float(self.config.get("query_timeout", 30)),
             )
-            self.connection.row_factory = sqlite3.Row
+            if self.config.get("read_only"):
+                self.connection.execute("PRAGMA query_only = ON")
             self._connection_time = time.time()
             logger.info("Connected to SQLite database: %s", self.db_path)
         except Exception as e:
@@ -53,12 +52,6 @@ class SQLiteDriver(BaseDriver):
             self._connection_time = None
             logger.info("Disconnected from SQLite")
 
-    def _create_connection(self):
-        return self.connection
-
-    def _close_connection(self):
-        pass
-
     def _execute_with_timeout(
         self, query: str, params: Any | None = None
     ) -> list[dict[str, Any]]:
@@ -68,29 +61,14 @@ class SQLiteDriver(BaseDriver):
         max_results = int(self.config.get("max_result_size", 10000))
         timeout = float(self.config.get("query_timeout", 30))
 
-        # sqlite3's connect(timeout=...) is only the busy/lock wait, not an
-        # execution-time bound. A watchdog thread calls connection.interrupt()
-        # after `timeout` seconds so a runaway query (e.g. a huge recursive CTE
-        # or cartesian product) is aborted instead of pinning a core forever.
-        done = threading.Event()
+        # connect(timeout=...) only bounds the wait for a lock. SQLite calls this
+        # handler every N virtual-machine steps and aborts the query once it returns
+        # true, so a runaway query cannot pin a core forever.
+        deadline = time.monotonic() + timeout
+        self.connection.set_progress_handler(lambda: time.monotonic() > deadline, 10_000)
 
-        def _watchdog() -> None:
-            if not done.wait(timeout):
-                conn = self.connection
-                if conn is not None:
-                    try:
-                        conn.interrupt()
-                    except Exception:  # noqa: S110  # pragma: no cover - watchdog abort best-effort
-                        pass
-
-        watcher = threading.Thread(
-            target=_watchdog, name="sqlite-query-watchdog", daemon=True
-        )
-        watcher.start()
-
-        cur = None
+        cur = self.connection.cursor()
         try:
-            cur = self.connection.cursor()
             # Bind via the DBAPI — params may be a sequence (?) or mapping
             # (:name); values are never string-formatted into the SQL.
             if params is not None:
@@ -98,51 +76,55 @@ class SQLiteDriver(BaseDriver):
             else:
                 cur.execute(query)
             if cur.description:
-                cols = [d[0] for d in cur.description]
-                # Stream rows and stop one past the cap: memory is bounded to
-                # the cap even for an effectively unbounded result set. We never
-                # fetchall() — that was the DoS.
+                # Stop one past the cap: memory stays bounded even for an
+                # effectively unbounded result set.
                 rows = cur.fetchmany(max_results + 1)
-                if len(rows) > max_results:
-                    logger.warning(
-                        "Result truncated to max_result_size=%d rows", max_results
-                    )
-                    rows = rows[:max_results]
-                return [dict(zip(cols, row, strict=False)) for row in rows]
-            self.connection.commit()
+                result = build_rows([d[0] for d in cur.description], rows, max_results)
+                cur.close()
+                if self.connection.in_transaction and not self._in_transaction:
+                    self.connection.commit()  # INSERT ... RETURNING
+                return result
+            if not self._in_transaction:
+                self.connection.commit()
             return [{"affected_rows": cur.rowcount}]
         except Exception as e:
-            try:
+            if not self._in_transaction:
                 self.connection.rollback()
-            except Exception:  # noqa: S110  # pragma: no cover - rollback best-effort
-                pass
             # Full detail to the driver log only; the caller gets a generic
             # message so raw DB internals never leak.
             logger.debug("SQLite execution failed: %s", e, exc_info=True)
             raise ExecutionError("query execution failed") from e
         finally:
-            done.set()
-            watcher.join(timeout=timeout + 1)
-            if cur is not None:
-                try:
-                    cur.close()
-                except Exception:  # noqa: S110  # pragma: no cover - cursor close best-effort
-                    pass
+            cur.close()
+            self.connection.set_progress_handler(None, 0)
 
     def _fetch_schema_impl(self) -> dict[str, dict[str, str]]:
         if self.connection is None:
             raise ConnectionError("Not connected")
         cur = self.connection.cursor()
         cur.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') "
+            "AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'"
         )
-        tables = [r[0] for r in cur.fetchall()]
         schema: dict[str, dict[str, str]] = {}
-        for table in tables:
-            # table names from sqlite_master are trusted identifiers
-            cur.execute(f'PRAGMA table_info("{table}")')
-            cols = cur.fetchall()
-            schema[table] = {c[1]: c[2] for c in cols}
+        indexes: dict[str, list[str]] = {}
+        for (table,) in cur.fetchall():
+            cur.execute("SELECT name, type, pk FROM pragma_table_info(?)", (table,))
+            columns = {
+                name: f"{ctype} PRIMARY KEY".strip() if pk else ctype
+                for name, ctype, pk in cur.fetchall()
+            }
+            cur.execute('SELECT "from", "table", "to" FROM pragma_foreign_key_list(?)', (table,))
+            for column, ref_table, ref_column in cur.fetchall():
+                if column in columns:
+                    columns[column] += f" REFERENCES {ref_table}({ref_column or 'id'})"
+            schema[table] = columns
+            cur.execute("SELECT name FROM pragma_index_list(?) WHERE origin = 'c'", (table,))
+            names = [name for (name,) in cur.fetchall()]
+            if names:
+                indexes[table] = names
+        cur.close()
+        self.indexes = indexes
         return schema
 
     @property

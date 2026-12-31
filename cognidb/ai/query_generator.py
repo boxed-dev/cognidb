@@ -5,12 +5,14 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from ..core.exceptions import TranslationError
+from ..core.exceptions import IntentError, TranslationError
 from ..core.query_intent import QueryIntent
 from ..security.sanitizer import InputSanitizer
-from .intent_schema import intent_from_json
+from .intent_schema import UnanswerableError, intent_from_json
 from .llm_manager import LLMManager
 from .prompt_builder import PromptBuilder
+
+_SQL_BLOCK_RE = re.compile(r"```(?:\w+)?[ \t]*\r?\n(.*?)```", re.DOTALL)
 
 
 class QueryGenerator:
@@ -76,7 +78,6 @@ class QueryGenerator:
             response = self.llm_manager.generate(prompt)
             sql_query = self._extract_sql(response.content)
             
-            # Validate basic SQL structure
             if not self._is_valid_sql(sql_query):
                 raise TranslationError("Generated SQL is invalid")
             
@@ -98,14 +99,40 @@ class QueryGenerator:
             TranslationError: If generation or intent parsing fails.
         """
         sanitized_query = self.sanitizer.sanitize_natural_language(natural_language_query)
-        prompt = self.prompt_builder.build_intent_generation_prompt(
+        return self._intent_from(self.prompt_builder.build_intent_generation_prompt(
             sanitized_query, schema, examples
-        )
+        ))
+
+    def repair_intent(self,
+                     natural_language_query: str,
+                     problem: str,
+                     schema: dict[str, dict[str, str]],
+                     examples: list[dict[str, str]] | None = None) -> QueryIntent:
+        """Ask once more for an intent, telling the model what was wrong."""
+        sanitized_query = self.sanitizer.sanitize_natural_language(natural_language_query)
+        return self._intent_from(self.prompt_builder.build_intent_repair_prompt(
+            sanitized_query, schema, problem, examples
+        ))
+
+    def repair_sql_with_error(self,
+                             sql_query: str,
+                             problem: str,
+                             schema: dict[str, dict[str, str]]) -> str:
+        """Ask for a corrected version of a failed free-form SQL query."""
+        prompt = self.prompt_builder.build_sql_repair_prompt(sql_query, problem, schema)
+        return self._extract_sql(self.llm_manager.generate(prompt).content)
+
+    def _intent_from(self, prompt: str) -> QueryIntent:
         try:
-            response = self.llm_manager.generate(prompt)
-            return intent_from_json(response.content)
+            content = self.llm_manager.generate(prompt).content
         except Exception as e:
             raise TranslationError(f"Failed to generate query intent: {e}") from e
+        try:
+            return intent_from_json(content)
+        except UnanswerableError as e:
+            raise TranslationError(f"This question cannot be answered: {e}") from e
+        except ValueError as e:
+            raise IntentError(f"Failed to generate query intent: {e}") from e
     
     def explain_query(self,
                      sql_query: str,
@@ -123,7 +150,7 @@ class QueryGenerator:
         prompt = self.prompt_builder.build_query_explanation_prompt(sql_query, schema)
         
         try:
-            response = self.llm_manager.generate(prompt, temperature=0.3)
+            response = self.llm_manager.generate(prompt)
             return response.content
         except Exception as e:
             return f"Could not generate explanation: {str(e)}"
@@ -131,61 +158,35 @@ class QueryGenerator:
     def optimize_query(self,
                       sql_query: str,
                       schema: dict[str, dict[str, str]],
-                      performance_stats: dict[str, Any] | None = None) -> tuple[str, str]:
+                      performance_stats: dict[str, Any] | None = None,
+                      indexes: dict[str, list[str]] | None = None) -> tuple[str, str]:
         """
-        Generate optimized version of SQL query.
+        Suggest an optimized version of a SQL query. The suggestion is not executed.
         
         Args:
             sql_query: SQL query to optimize
-            schema: Database schema with indexes
+            schema: Database schema
             performance_stats: Optional performance statistics
+            indexes: Optional index descriptions per table
             
         Returns:
             Tuple of (optimized_query, explanation)
+
+        Raises:
+            TranslationError: If the model call fails or returns no SQL.
         """
         prompt = self.prompt_builder.build_optimization_prompt(
-            sql_query,
-            schema,
-            performance_stats
+            sql_query, schema, performance_stats, indexes
         )
-        
         try:
-            response = self.llm_manager.generate(prompt, temperature=0.2)
-            
-            # Extract optimized query and explanation
-            content = response.content
-            if "```sql" in content:
-                # Extract SQL from markdown
-                sql_match = re.search(r'```sql\n(.*?)\n```', content, re.DOTALL)
-                if sql_match:
-                    optimized_query = sql_match.group(1).strip()
-                    explanation = content.replace(sql_match.group(0), '').strip()
-                    return optimized_query, explanation
-            
-            # Try to split by common patterns
-            lines = content.split('\n')
-            sql_lines = []
-            explanation_lines = []
-            in_sql = True
-            
-            for line in lines:
-                if line.strip() and not line.startswith(('--', '#', '//')):
-                    if in_sql and any(keyword in line.upper() for keyword in 
-                                    ['EXPLANATION:', 'CHANGES:', 'OPTIMIZATION:']):
-                        in_sql = False
-                    
-                    if in_sql:
-                        sql_lines.append(line)
-                    else:
-                        explanation_lines.append(line)
-            
-            optimized_query = '\n'.join(sql_lines).strip()
-            explanation = '\n'.join(explanation_lines).strip()
-            
-            return optimized_query, explanation
-            
+            content = self.llm_manager.generate(prompt).content
         except Exception as e:
-            return sql_query, f"Could not optimize: {str(e)}"
+            raise TranslationError(f"Could not optimize: {e}") from e
+
+        block = _SQL_BLOCK_RE.search(content)
+        if not block:
+            raise TranslationError("Could not optimize: the model returned no SQL")
+        return block.group(1).strip(), content.replace(block.group(0), "").strip()
     
     def suggest_queries(self,
                        partial_query: str,
@@ -219,7 +220,7 @@ Suggestions:"""
         )
 
         try:
-            response = self.llm_manager.generate(prompt, temperature=0.7)
+            response = self.llm_manager.generate(prompt)
             
             # Extract suggestions
             suggestions = []
@@ -236,15 +237,9 @@ Suggestions:"""
     
     def _extract_sql(self, llm_response: str) -> str:
         """Extract SQL query from LLM response."""
-        # Remove markdown code blocks if present
-        if "```sql" in llm_response:
-            match = re.search(r'```sql\n(.*?)\n```', llm_response, re.DOTALL)
-            if match:
-                llm_response = match.group(1)
-        elif "```" in llm_response:
-            match = re.search(r'```\n(.*?)\n```', llm_response, re.DOTALL)
-            if match:
-                llm_response = match.group(1)
+        block = _SQL_BLOCK_RE.search(llm_response)
+        if block:
+            llm_response = block.group(1)
         
         # Clean up the response
         sql_query = llm_response.strip()
@@ -255,19 +250,13 @@ Suggestions:"""
         elif sql_query.startswith("'") and sql_query.endswith("'"):
             sql_query = sql_query[1:-1]
         
-        # Ensure it ends with semicolon
-        if not sql_query.endswith(';'):
-            sql_query += ';'
-        
-        return sql_query
+        return sql_query.strip()
     
     def _is_valid_sql(self, sql_query: str) -> bool:
         """Basic SQL validation."""
         if not sql_query or not sql_query.strip():
             return False
         
-        # Check for basic SQL structure
-        sql_upper = sql_query.upper()
-        valid_starts = ['SELECT', 'WITH', 'SHOW', 'DESCRIBE', 'EXPLAIN']
-        
-        return any(sql_upper.strip().startswith(start) for start in valid_starts)
+        # Only tells SQL from prose; the AST guard decides what may run.
+        first_word = sql_query.lstrip("( \n\t").split(None, 1)[0].upper()
+        return first_word in {"SELECT", "WITH", "INSERT", "UPDATE", "DELETE"}

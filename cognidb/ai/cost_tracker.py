@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
+import threading
 from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 class CostTracker:
@@ -35,8 +40,10 @@ class CostTracker:
             Path.home() / '.cognidb' / 'usage.json'
         )
         
+        self._lock = threading.Lock()
+
         # Usage data structure
-        self.usage_data = defaultdict(lambda: {
+        self.usage_data: defaultdict[str, Any] = defaultdict(lambda: {
             'requests': 0,
             'tokens': {'prompt': 0, 'completion': 0, 'total': 0},
             'cost': 0.0,
@@ -60,18 +67,21 @@ class CostTracker:
         """
         today = datetime.now().strftime('%Y-%m-%d')
         
-        # Update daily stats
-        self.usage_data[today]['requests'] += 1
-        self.usage_data[today]['cost'] += cost
-        self.usage_data[today]['tokens']['prompt'] += token_usage.get('prompt_tokens', 0)
-        self.usage_data[today]['tokens']['completion'] += token_usage.get('completion_tokens', 0)
-        self.usage_data[today]['tokens']['total'] += token_usage.get('total_tokens', 0)
-        
-        if model:
-            self.usage_data[today]['models'][model] += 1
-        
-        # Save data
-        self._save_usage_data()
+        with self._lock:
+            day = self.usage_data[today]
+            day['requests'] += 1
+            day['cost'] += cost
+            day['tokens']['prompt'] += token_usage.get('prompt_tokens', 0)
+            day['tokens']['completion'] += token_usage.get('completion_tokens', 0)
+            day['tokens']['total'] += token_usage.get('total_tokens', 0)
+            if model:
+                day['models'][model] += 1
+            self._save_usage_data()
+
+    def get_request_count(self, date: str | None = None) -> int:
+        """Number of model requests on a day (default: today)."""
+        date = date or datetime.now().strftime('%Y-%m-%d')
+        return self.usage_data.get(date, {}).get('requests', 0)
     
     def get_daily_cost(self, date: str | None = None) -> float:
         """
@@ -170,7 +180,7 @@ class CostTracker:
         end_date = datetime.now()
         start_date = end_date - timedelta(days=days-1)
         
-        summary = {
+        summary: dict[str, Any] = {
             'period': f"{start_date.strftime('%Y-%m-%d')} to {end_date.strftime('%Y-%m-%d')}",
             'total_cost': 0.0,
             'total_requests': 0,
@@ -291,39 +301,36 @@ class CostTracker:
     
     def _load_usage_data(self) -> None:
         """Load usage data from storage."""
+        path = Path(self.storage_path)
         try:
-            if Path(self.storage_path).exists():
-                with open(self.storage_path) as f:
-                    data = json.load(f)
-                    # Convert to defaultdict structure
-                    for date, usage in data.items():
-                        self.usage_data[date] = usage
-                        if 'models' in usage:
-                            self.usage_data[date]['models'] = defaultdict(
-                                int, usage['models']
-                            )
-        except Exception:  # noqa: S110 - best-effort cache load; a corrupt/absent file falls back to empty
-            # If loading fails, start fresh
-            pass
+            data = json.loads(path.read_text(encoding='utf-8'))
+            loaded = {
+                date: {
+                    'requests': int(usage['requests']),
+                    'tokens': {
+                        k: int(usage['tokens'][k]) for k in ('prompt', 'completion', 'total')
+                    },
+                    'cost': float(usage['cost']),
+                    'models': defaultdict(int, usage.get('models', {})),
+                }
+                for date, usage in data.items()
+            }
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            # Say so: starting from zero also resets today's spending limit.
+            logger.warning("Ignoring unreadable usage file %s: %s", path, e)
+            return
+        self.usage_data.update(loaded)
     
     def _save_usage_data(self) -> None:
-        """Save usage data to storage."""
+        """Save usage data, replacing the file in one step so a crash cannot corrupt it."""
+        path = Path(self.storage_path)
+        temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
         try:
-            # Ensure directory exists
-            Path(self.storage_path).parent.mkdir(parents=True, exist_ok=True)
-            
-            # Convert defaultdict to regular dict for JSON serialization
-            data_to_save = {}
-            for date, usage in self.usage_data.items():
-                data_to_save[date] = {
-                    'requests': usage['requests'],
-                    'tokens': usage['tokens'],
-                    'cost': usage['cost'],
-                    'models': dict(usage['models'])
-                }
-            
-            with open(self.storage_path, 'w') as f:
-                json.dump(data_to_save, f, indent=2)
-        except Exception:  # noqa: S110 - best-effort persistence must never fail the caller's request
-            # Log error but don't fail the request
-            pass
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary.write_text(json.dumps(self.usage_data, indent=2), encoding='utf-8')
+            temporary.replace(path)
+        except OSError as e:
+            # Tracking must not fail the caller's request
+            logger.warning("Could not save usage data to %s: %s", path, e)

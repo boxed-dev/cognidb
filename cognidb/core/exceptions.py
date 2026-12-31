@@ -1,10 +1,12 @@
 """Custom exceptions for CogniDB."""
 
+from __future__ import annotations
+
 
 class CogniDBError(Exception):
     """Base exception for all CogniDB errors."""
     
-    def __init__(self, message: str, details: dict = None):
+    def __init__(self, message: str, details: dict | None = None):
         super().__init__(message)
         self.message = message
         self.details = details or {}
@@ -61,6 +63,6 @@ class CacheError(CogniDBError):
 class RateLimitError(CogniDBError):
     """Raised when rate limits are exceeded."""
     
-    def __init__(self, message: str, retry_after: int = None, details: dict = None):
+    def __init__(self, message: str, retry_after: int | None = None, details: dict | None = None):
         super().__init__(message, details)
         self.retry_after = retry_after

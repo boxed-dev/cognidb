@@ -32,6 +32,11 @@ from ..core.query_intent import (
 # deliberate, separately-gated feature — an LLM must not reach it by accident.
 _READ_TYPES: frozenset[str] = frozenset({"SELECT", "AGGREGATE", "COUNT", "DISTINCT"})
 
+
+class UnanswerableError(ValueError):
+    """The model reported that the schema cannot answer the question."""
+
+
 # Compact spec embedded in the generation prompt. Kept terse on purpose: the model
 # only needs the shape and the allowed enum tokens.
 INTENT_JSON_CONTRACT = """Return ONLY a single JSON object (no prose, no fences, no comments) with this shape:
@@ -70,6 +75,7 @@ Rules:
 - Give every aggregation an alias, and use that alias in "having" and "order_by".
 - For text search use ILIKE with % wildcards.
 - Work out relative dates yourself from the current date and write them as literals.
+- If the schema cannot answer the question, return {"error": "<short reason>"} instead.
 - Put every literal in a "value" field (it becomes a bound parameter) -- never build raw SQL."""  # noqa: E501
 
 
@@ -83,7 +89,7 @@ def intent_from_dict(data: Any) -> QueryIntent:
     if not isinstance(data, dict):
         raise ValueError("intent must be a JSON object")
     if isinstance(data.get("error"), str):
-        raise ValueError(f"the model could not answer: {data['error']}")
+        raise UnanswerableError(data["error"])
 
     raw_type = data.get("query_type")
     if raw_type is None:

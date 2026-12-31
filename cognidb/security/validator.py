@@ -21,7 +21,6 @@ from ..core.interfaces import SecurityValidator
 from ..core.query_intent import QueryIntent
 from . import sql_guard
 
-
 _SELECT_TYPES = frozenset({"SELECT", "AGGREGATE", "COUNT", "DISTINCT"})
 
 

@@ -3,27 +3,55 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from abc import abstractmethod
+from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
 from typing import Any
 
 from ..core.exceptions import ConnectionError, ExecutionError, SchemaError
 from ..core.interfaces import DatabaseDriver
-from ..security.sanitizer import InputSanitizer
 
 logger = logging.getLogger(__name__)
+
+
+class QueryRows(list[dict[str, Any]]):
+    """Result rows, plus whether the row cap cut them short."""
+
+    truncated: bool = False
+
+
+def build_rows(columns: Iterable[str], rows: Sequence[Sequence[Any]], cap: int) -> QueryRows:
+    """Turn DBAPI tuples into dicts, keeping at most ``cap`` rows.
+
+    A dict cannot hold two ``id`` columns, so repeats become ``id_2``, ``id_3``, ...
+    """
+    names: list[str] = []
+    for column in columns:
+        name, n = column, 1
+        while name in names:
+            n += 1
+            name = f"{column}_{n}"
+        names.append(name)
+    result = QueryRows(dict(zip(names, row, strict=False)) for row in rows[:cap])
+    result.truncated = len(rows) > cap
+    if result.truncated:
+        logger.warning("Result truncated to max_result_size=%d rows", cap)
+    return result
 
 
 class BaseDriver(DatabaseDriver):
     """
     Base database driver with common functionality.
+
+    A driver owns one connection. Calls from several threads are safe and run one
+    at a time; use one driver per worker for parallel queries.
     
     Provides:
     - Connection management
     - Query execution with timeouts
     - Schema caching
-    - Security validation
     - Error handling
     """
     
@@ -35,27 +63,32 @@ class BaseDriver(DatabaseDriver):
             config: Database configuration
         """
         self.config = config
-        self.connection = None
-        self.schema_cache = None
-        self.schema_cache_time = 0
-        self.schema_cache_ttl = 3600  # 1 hour
-        self.sanitizer = InputSanitizer()
-        self._connection_time = None
+        self.connection: Any = None
+        self.schema_cache: dict[str, dict[str, str]] | None = None
+        self.schema_cache_time = 0.0
+        self.schema_cache_ttl = config.get('schema_ttl', 3600)
+        # Index descriptions per table, filled in by fetch_schema()
+        self.indexes: dict[str, list[str]] = {}
+        self._connection_time: float | None = None
+        self._lock = threading.RLock()
+        self._in_transaction = False
         
     @contextmanager
     def transaction(self):
-        """Context manager for database transactions."""
-        if not self.supports_transactions:
-            yield
-            return
-        
-        try:
-            self._begin_transaction()
-            yield
-            self._commit_transaction()
-        except Exception as e:
-            self._rollback_transaction()
-            raise ExecutionError(f"Transaction failed: {str(e)}") from e
+        """Run every statement in the block atomically: commit at the end or roll back."""
+        with self._lock:
+            if self._in_transaction:
+                raise ExecutionError("Transactions cannot be nested")
+            try:
+                self._begin_transaction()
+                self._in_transaction = True
+                yield
+                self._commit_transaction()
+            except Exception as e:
+                self._rollback_transaction()
+                raise ExecutionError(f"Transaction failed: {str(e)}") from e
+            finally:
+                self._in_transaction = False
     
     def execute_native_query(self, 
                            query: str, 
@@ -79,8 +112,8 @@ class BaseDriver(DatabaseDriver):
         start_time = time.time()
 
         try:
-            # Execute with timeout
-            results = self._execute_with_timeout(query, params)
+            with self._lock:
+                results = self._execute_with_timeout(query, params)
 
             # Log execution time
             execution_time = time.time() - start_time
@@ -131,15 +164,16 @@ class BaseDriver(DatabaseDriver):
         Returns:
             Dictionary mapping table names to column info
         """
-        # Check cache
-        if self.schema_cache and (time.time() - self.schema_cache_time) < self.schema_cache_ttl:
+        age = time.time() - self.schema_cache_time
+        if self.schema_cache is not None and age < self.schema_cache_ttl:
             logger.debug("Using cached schema")
             return self.schema_cache
         
         logger.info("Fetching database schema")
         
         try:
-            schema = self._fetch_schema_impl()
+            with self._lock:
+                schema = self._fetch_schema_impl()
             
             # Cache the schema
             self.schema_cache = schema
@@ -153,33 +187,12 @@ class BaseDriver(DatabaseDriver):
             raise SchemaError(f"Failed to fetch schema: {str(e)}") from e
     
     def validate_table_name(self, table_name: str) -> bool:
-        """Validate that a table name exists and is safe."""
-        # Sanitize the table name
-        try:
-            sanitized = self.sanitizer.sanitize_identifier(table_name)
-        except ValueError:
-            return False
-        
-        # Check if table exists in schema
-        schema = self.fetch_schema()
-        return sanitized in schema
+        """Whether exactly this table exists (the name itself is not cleaned up)."""
+        return table_name in self.fetch_schema()
     
     def validate_column_name(self, table_name: str, column_name: str) -> bool:
-        """Validate that a column exists in the table."""
-        # Validate table first
-        if not self.validate_table_name(table_name):
-            return False
-        
-        # Sanitize column name
-        try:
-            sanitized_column = self.sanitizer.sanitize_identifier(column_name)
-        except ValueError:
-            return False
-        
-        # Check if column exists
-        schema = self.fetch_schema()
-        table_columns = schema.get(table_name, {})
-        return sanitized_column in table_columns
+        """Whether exactly this column exists in the table."""
+        return column_name in self.fetch_schema().get(table_name, {})
     
     def get_connection_info(self) -> dict[str, Any]:
         """Get connection information (for debugging, minus secrets)."""
@@ -220,16 +233,6 @@ class BaseDriver(DatabaseDriver):
         self.connect()
     
     # Abstract methods to be implemented by subclasses
-    
-    @abstractmethod
-    def _create_connection(self):
-        """Create the actual database connection."""
-        pass
-    
-    @abstractmethod
-    def _close_connection(self):
-        """Close the database connection."""
-        pass
     
     @abstractmethod
     def _execute_with_timeout(

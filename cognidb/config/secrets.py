@@ -72,20 +72,20 @@ class SecretsManager:
         value = None
         
         if self.provider == "env":
-            value = os.getenv(key, default)
+            value = os.getenv(key)
         elif self.provider == "file":
-            value = self._get_file_secret(key, default)
+            value = self._get_file_secret(key, None)
         elif self.provider == "aws":
-            value = self._get_aws_secret(key, default)
+            value = self._get_aws_secret(key, None)
         elif self.provider == "vault":
-            value = self._get_vault_secret(key, default)
+            value = self._get_vault_secret(key, None)
         elif self.provider == "azure":
-            value = self._get_azure_secret(key, default)
+            value = self._get_azure_secret(key, None)
         
         # Cache the value
-        if value is not None:
-            self._cache[key] = value
-        
+        if value is None:
+            return default  # not cached: the secret may be created later
+        self._cache[key] = value
         return value
     
     def set_secret(self, key: str, value: Any) -> None:
@@ -190,6 +190,8 @@ class SecretsManager:
     def _save_secrets_file(self) -> None:
         """Save secrets to the encrypted keystore with 0600 permissions."""
         try:
+            if self._cipher is None:
+                raise ConfigurationError("The secrets file is not open")
             data = json.dumps(self._secrets_data).encode()
             ciphertext = self._cipher.encrypt(data)
             envelope = {
@@ -198,9 +200,14 @@ class SecretsManager:
             }
 
             path = Path(self.secrets_file)
-            with open(path, 'w') as f:
+            # Owner-only from the first byte, then swapped in whole: a crash midway
+            # must not cost the user every stored secret.
+            temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+            temporary.unlink(missing_ok=True)
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, 'w') as f:
                 json.dump(envelope, f)
-            os.chmod(path, 0o600)
+            temporary.replace(path)
         except Exception as e:
             raise ConfigurationError(f"Failed to save secrets file: {e}") from e
     
@@ -240,9 +247,11 @@ class SecretsManager:
             if 'SecretString' in response:
                 secret = response['SecretString']
                 try:
-                    return json.loads(secret)
+                    parsed = json.loads(secret)
                 except json.JSONDecodeError:
                     return secret
+                # A password such as "12345" is valid JSON too; keep it a string.
+                return parsed if isinstance(parsed, dict) else secret
             else:
                 return base64.b64decode(response['SecretBinary'])
         except self._aws_client.exceptions.ResourceNotFoundException:
@@ -296,15 +305,21 @@ class SecretsManager:
     
     def _get_vault_secret(self, key: str, default: Any) -> Any:
         """Get secret from HashiCorp Vault."""
+        from hvac.exceptions import InvalidPath
+
         try:
             mount_point = self.config.get('mount_point', 'secret')
             response = self._vault_client.secrets.kv.v2.read_secret_version(
                 path=key,
                 mount_point=mount_point
             )
-            return response['data']['data']
-        except Exception:
+        except InvalidPath:
             return default
+        except Exception as e:
+            raise ConfigurationError(f"Failed to get Vault secret: {e}") from e
+        data = response['data']['data']
+        # set_secret() wraps a plain value, because Vault only stores mappings.
+        return data['value'] if set(data) == {'value'} else data
     
     def _set_vault_secret(self, key: str, value: Any) -> None:
         """Set secret in HashiCorp Vault."""
@@ -354,11 +369,14 @@ class SecretsManager:
     
     def _get_azure_secret(self, key: str, default: Any) -> Any:
         """Get secret from Azure Key Vault."""
+        from azure.core.exceptions import ResourceNotFoundError
+
         try:
-            secret = self._azure_client.get_secret(key)
-            return secret.value
-        except Exception:
+            return self._azure_client.get_secret(key).value
+        except ResourceNotFoundError:
             return default
+        except Exception as e:
+            raise ConfigurationError(f"Failed to get Azure secret: {e}") from e
     
     def _set_azure_secret(self, key: str, value: Any) -> None:
         """Set secret in Azure Key Vault."""

@@ -151,13 +151,19 @@ def test_fetchmany_row_cap_truncates_large_result():
 
 
 def test_query_timeout_aborts_slow_query():
-    """A deliberately slow SELECT is aborted by MAX_EXECUTION_TIME."""
+    """A runaway SELECT is aborted by MAX_EXECUTION_TIME.
+
+    Not ``SELECT SLEEP(n)``: MySQL ends that early by returning 1, without an error.
+    """
+    columns = "information_schema.columns"
     with _connected_driver(query_timeout=1) as drv:
         started = time.perf_counter()
         with pytest.raises(ExecutionError):
-            drv.execute_native_query("SELECT SLEEP(5)")
-        elapsed = time.perf_counter() - started
-        assert elapsed < 4.0
+            drv.execute_native_query(
+                f"SELECT COUNT(*) FROM {columns} a, {columns} b, {columns} c "
+                "WHERE a.column_name < b.column_name AND b.column_name < c.column_name"
+            )
+        assert time.perf_counter() - started < 4.0
 
 
 def test_fetch_schema_returns_created_tables_and_columns(mysql_driver):

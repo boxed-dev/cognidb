@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
+from datetime import date
 from typing import Any
 
-from ..core.query_intent import QueryIntent
+from ..intent.resolver import table_columns
 
 
 class PromptBuilder:
@@ -81,6 +83,8 @@ class PromptBuilder:
         # Construct the prompt
         prompt = f"""You are an expert SQL query generator for {self.database_type} databases.
 
+Current date: {date.today().isoformat()}
+
 Database Schema:
 {schema_desc}
 
@@ -91,7 +95,7 @@ Important Instructions:
 2. Use proper {self.database_type} syntax and functions
 3. Always use table aliases for clarity
 4. Include appropriate JOINs when querying multiple tables
-5. Use parameterized placeholders (?) for any user-provided values
+5. Write literal values inline; do not use placeholders
 6. Ensure the query is optimized for performance
 7. Handle NULL values appropriately
 8. Use appropriate data type conversions when needed
@@ -117,19 +121,46 @@ SQL Query:"""
         from .intent_schema import INTENT_JSON_CONTRACT
 
         schema_desc = self._build_schema_description(schema)
-        examples_section = self._build_examples_section(examples) if examples else ""
+        examples_section = self._build_intent_examples(examples) if examples else ""
 
         return f"""You translate a natural-language request into a structured query intent \
 for a {self.database_type} database. You do NOT write SQL.
 
+Current date: {date.today().isoformat()}
+
 Database Schema:
 {schema_desc}
-{examples_section}
 {INTENT_JSON_CONTRACT}
-
+{examples_section}
 User Query: {natural_language_query}
 
 JSON intent:"""
+
+    def build_intent_repair_prompt(self,
+                                   natural_language_query: str,
+                                   schema: dict[str, dict[str, str]],
+                                   problem: str,
+                                   examples: list[dict[str, Any]] | None = None) -> str:
+        """Ask again for an intent, saying what was wrong with the previous one."""
+        base = self.build_intent_generation_prompt(natural_language_query, schema, examples)
+        head, _, _ = base.rpartition("JSON intent:")
+        return f"{head}Your previous answer failed: {problem}\nFix that.\n\nJSON intent:"
+
+    def build_sql_repair_prompt(self,
+                                sql_query: str,
+                                problem: str,
+                                schema: dict[str, dict[str, str]]) -> str:
+        """Ask for a corrected version of a SQL query that failed."""
+        return f"""This {self.database_type} query failed. Return ONLY the corrected SQL query.
+
+Database Schema:
+{self._build_schema_description(schema)}
+Query:
+{sql_query}
+
+Error: {problem}
+
+Corrected SQL:"""
 
     def build_query_explanation_prompt(self,
                                      sql_query: str,
@@ -165,7 +196,8 @@ Explanation:"""
     def build_optimization_prompt(self,
                                 sql_query: str,
                                 schema: dict[str, dict[str, str]],
-                                performance_stats: dict[str, Any] | None = None) -> str:
+                                performance_stats: dict[str, Any] | None = None,
+                                indexes: dict[str, list[str]] | None = None) -> str:
         """
         Build prompt for query optimization suggestions.
         
@@ -173,11 +205,12 @@ Explanation:"""
             sql_query: SQL query to optimize
             schema: Database schema with index information
             performance_stats: Optional query performance statistics
+            indexes: Optional index descriptions per table
             
         Returns:
             Prompt for optimization
         """
-        schema_desc = self._build_schema_description(schema, include_indexes=True)
+        schema_desc = self._build_schema_description(schema, indexes)
         
         perf_section = ""
         if performance_stats:
@@ -200,49 +233,25 @@ Provide optimization suggestions considering:
 4. Filtering efficiency
 5. Result set size reduction
 
+Reply with the optimized query in a ```sql code block, then a short explanation.
+
 Optimized Query and Explanation:"""
-    
-    def build_intent_to_sql_prompt(self,
-                                 query_intent: QueryIntent,
-                                 database_type: str) -> str:
-        """
-        Build prompt to convert QueryIntent to SQL.
-        
-        Args:
-            query_intent: Parsed query intent
-            database_type: Target database type
-            
-        Returns:
-            Prompt for SQL generation
-        """
-        intent_desc = self._describe_query_intent(query_intent)
-        
-        return f"""Convert the following query specification to {database_type} SQL:
-
-Query Specification:
-{intent_desc}
-
-Generate a properly formatted {database_type} SQL query that implements this specification.
-Use appropriate syntax and functions for {database_type}.
-
-SQL Query:"""
     
     def _build_schema_description(self, 
                                 schema: dict[str, dict[str, str]],
-                                include_indexes: bool = False) -> str:
+                                indexes: dict[str, list[str]] | None = None) -> str:
         """Build formatted schema description."""
         lines = []
         
         for table_name, columns in schema.items():
             lines.append(f"Table: {table_name}")
             
-            for col_name, col_type in columns.items():
+            for col_name, col_type in table_columns(columns).items():
                 lines.append(f"  - {col_name}: {col_type}")
             
-            if include_indexes and f"{table_name}_indexes" in schema:
+            if indexes and indexes.get(table_name):
                 lines.append("  Indexes:")
-                for index in schema[f"{table_name}_indexes"]:
-                    lines.append(f"    - {index}")
+                lines.extend(f"    - {index}" for index in indexes[table_name])
             
             lines.append("")
         
@@ -263,6 +272,22 @@ SQL Query:"""
         
         return "\n".join(lines)
     
+    def _build_intent_examples(self, examples: list[dict[str, Any]]) -> str:
+        """Render examples for intent mode.
+
+        An example may carry an ``intent`` object. One that only has ``sql`` still
+        shows which tables and columns a phrase means, but must not be imitated.
+        """
+        lines = ["Examples:\n"]
+        for example in examples:
+            lines.append(f"User Query: {example.get('query', '')}")
+            if example.get("intent") is not None:
+                lines.append(f"JSON intent: {json.dumps(example['intent'])}")
+            elif example.get("sql"):
+                lines.append(f"Meaning, as SQL (still answer in JSON): {example['sql']}")
+            lines.append("")
+        return "\n".join(lines)
+
     def _build_context_hints(self, context: dict[str, Any]) -> str:
         """Build context-specific hints."""
         hints = []
@@ -286,47 +311,6 @@ SQL Query:"""
             return "Context:\n" + "\n".join(f"- {hint}" for hint in hints) + "\n"
         
         return ""
-    
-    def _describe_query_intent(self, query_intent: QueryIntent) -> str:
-        """Convert QueryIntent to human-readable description."""
-        lines = []
-        
-        lines.append(f"Query Type: {query_intent.query_type.name}")
-        lines.append(f"Tables: {', '.join(query_intent.tables)}")
-        
-        if query_intent.columns:
-            cols = [str(col) for col in query_intent.columns]
-            lines.append(f"Columns: {', '.join(cols)}")
-        
-        if query_intent.joins:
-            lines.append("Joins:")
-            for join in query_intent.joins:
-                lines.append(
-                    f"  - {join.join_type.value} JOIN {join.right_table} "
-                    f"ON {join.left_table}.{join.left_column} = "
-                    f"{join.right_table}.{join.right_column}"
-                )
-        
-        if query_intent.conditions:
-            lines.append("Conditions: [Complex condition group]")
-        
-        if query_intent.group_by:
-            cols = [str(col) for col in query_intent.group_by]
-            lines.append(f"Group By: {', '.join(cols)}")
-        
-        if query_intent.order_by:
-            order_specs = []
-            for order in query_intent.order_by:
-                direction = "ASC" if order.ascending else "DESC"
-                order_specs.append(f"{order.column} {direction}")
-            lines.append(f"Order By: {', '.join(order_specs)}")
-        
-        if query_intent.limit:
-            lines.append(f"Limit: {query_intent.limit}")
-            if query_intent.offset:
-                lines.append(f"Offset: {query_intent.offset}")
-        
-        return "\n".join(lines)
     
     def _format_performance_stats(self, stats: dict[str, Any]) -> str:
         """Format performance statistics."""

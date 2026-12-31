@@ -5,8 +5,11 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Mapping
+from dataclasses import fields
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 import yaml
 
@@ -29,9 +32,10 @@ class ConfigLoader:
     Load configuration from multiple sources.
     
     Priority order (highest to lowest):
-    1. Environment variables
-    2. Config file (JSON/YAML)
-    3. Defaults
+    1. Overrides passed to :meth:`load`
+    2. Environment variables
+    3. Config file (JSON/YAML)
+    4. Defaults
     """
 
     # Matches explicit ``${VAR}`` placeholders in loaded string values.
@@ -48,23 +52,35 @@ class ConfigLoader:
             config_file: Path to configuration file
             secrets_manager: Secrets manager instance
         """
-        self.config_file = config_file or self._find_config_file()
+        # "" means "no file"; None means "look in the standard places".
+        self.config_file = self._find_config_file() if config_file is None else config_file
+        self._explicit_file = bool(config_file)
         self.secrets_manager = secrets_manager or SecretsManager()
         self._config_data: dict[str, Any] = {}
     
-    def load(self) -> Settings:
+    def load(
+        self, overrides: Mapping[str, Any] | None = None, *, require_llm: bool = True
+    ) -> Settings:
         """
         Load configuration from all sources.
+
+        Args:
+            overrides: Settings by section, e.g. ``{"database": {"type": "sqlite"}}``.
+                ``database`` may also be a URL string.
+            require_llm: Whether to insist on usable LLM settings.
         
         Returns:
             Settings object
         """
-        # Load from file if exists
-        if self.config_file and Path(self.config_file).exists():
-            self._load_from_file()
+        if self.config_file:
+            if Path(self.config_file).exists():
+                self._load_from_file()
+            elif self._explicit_file:
+                raise ConfigurationError(f"Config file not found: {self.config_file}")
         
         # Override with environment variables
         self._load_from_env()
+        self._apply_overrides(overrides or {})
         
         # Load secrets
         self._load_secrets()
@@ -73,7 +89,7 @@ class ConfigLoader:
         settings = self._create_settings()
         
         # Validate
-        errors = settings.validate()
+        errors = settings.validate(require_llm=require_llm)
         if errors:
             raise ConfigurationError(f"Configuration errors: {', '.join(errors)}")
         
@@ -110,13 +126,16 @@ class ConfigLoader:
     def _load_from_file(self) -> None:
         """Load configuration from file, expanding ``${ENV_VAR}`` placeholders."""
         try:
-            with open(self.config_file) as f:
-                if self.config_file.endswith(('.yaml', '.yml')):
+            path = str(self.config_file)
+            with open(path, encoding="utf-8") as f:
+                if path.endswith(('.yaml', '.yml')):
                     raw = yaml.safe_load(f)
                 else:
                     raw = json.load(f)
         except Exception as e:
             raise ConfigurationError(f"Failed to load config file: {e}") from e
+        if raw is not None and not isinstance(raw, dict):
+            raise ConfigurationError("The config file must contain a mapping of settings")
 
         # Resolve ${ENV_VAR} references after parsing so an unset variable
         # raises a clear ConfigurationError (never a silent placeholder).
@@ -152,12 +171,19 @@ class ConfigLoader:
     def _load_from_env(self) -> None:
         """Load configuration from environment variables."""
         # Database settings
+        # Many apps set DATABASE_URL for themselves, so it never displaces a database
+        # named in the config file.
+        if os.environ.get('DATABASE_URL') and not self._section('database'):
+            self._merge('database', database_from_url(os.environ['DATABASE_URL']))
         if 'DB_TYPE' in os.environ:
             self._set_nested('database.type', os.environ['DB_TYPE'])
         if 'DB_HOST' in os.environ:
             self._set_nested('database.host', os.environ['DB_HOST'])
         if 'DB_PORT' in os.environ:
-            self._set_nested('database.port', int(os.environ['DB_PORT']))
+            try:
+                self._set_nested('database.port', int(os.environ['DB_PORT']))
+            except ValueError:
+                raise ConfigurationError("DB_PORT must be a number") from None
         if 'DB_NAME' in os.environ:
             self._set_nested('database.database', os.environ['DB_NAME'])
         if 'DB_USER' in os.environ:
@@ -172,6 +198,8 @@ class ConfigLoader:
             self._set_nested('llm.api_key', os.environ['LLM_API_KEY'])
         if 'LLM_MODEL' in os.environ:
             self._set_nested('llm.model_name', os.environ['LLM_MODEL'])
+        if 'LLM_BASE_URL' in os.environ:
+            self._set_nested('llm.base_url', os.environ['LLM_BASE_URL'])
         
         # Cache settings
         if 'CACHE_PROVIDER' in os.environ:
@@ -200,136 +228,62 @@ class ConfigLoader:
         
         # LLM API key
         if not self._get_nested('llm.api_key'):
+            provider = str(self._get_nested('llm.provider') or 'openai')
+            standard_name = {
+                'openai': 'OPENAI_API_KEY',
+                'anthropic': 'ANTHROPIC_API_KEY',
+                'azure_openai': 'AZURE_OPENAI_API_KEY',
+            }.get(provider)
             api_key = self.secrets_manager.get_secret('LLM_API_KEY')
+            if not api_key and standard_name:
+                api_key = self.secrets_manager.get_secret(standard_name)
             if api_key:
                 self._set_nested('llm.api_key', api_key)
-        
-        # Redis password
-        if not self._get_nested('cache.redis_password'):
-            redis_password = self.secrets_manager.get_secret('REDIS_PASSWORD')
-            if redis_password:
-                self._set_nested('cache.redis_password', redis_password)
-        
-        # Encryption key
-        if not self._get_nested('security.encryption_key'):
-            encryption_key = self.secrets_manager.get_secret('ENCRYPTION_KEY')
-            if encryption_key:
-                self._set_nested('security.encryption_key', encryption_key)
-    
+
     def _create_settings(self) -> Settings:
         """Create Settings object from loaded configuration."""
-        # Database configuration
-        db_config = self._get_nested('database', {})
-        database = DatabaseConfig(
-            type=DatabaseType(db_config.get('type', 'postgresql')),
-            host=db_config.get('host', 'localhost'),
-            port=db_config.get('port', 5432),
-            database=db_config.get('database', 'cognidb'),
-            username=db_config.get('username'),
-            password=db_config.get('password'),
-            pool_size=db_config.get('pool_size', 5),
-            max_overflow=db_config.get('max_overflow', 10),
-            pool_timeout=db_config.get('pool_timeout', 30),
-            pool_recycle=db_config.get('pool_recycle', 3600),
-            ssl_enabled=db_config.get('ssl_enabled', False),
-            ssl_ca_cert=db_config.get('ssl_ca_cert'),
-            ssl_client_cert=db_config.get('ssl_client_cert'),
-            ssl_client_key=db_config.get('ssl_client_key'),
-            query_timeout=db_config.get('query_timeout', 30),
-            max_result_size=db_config.get('max_result_size', 10000),
-            options=db_config.get('options', {})
-        )
-        
-        # LLM configuration
-        llm_config = self._get_nested('llm', {})
-        llm = LLMConfig(
-            provider=LLMProvider(llm_config.get('provider', 'openai')),
-            api_key=llm_config.get('api_key'),
-            model_name=llm_config.get('model_name', 'gpt-4'),
-            temperature=llm_config.get('temperature', 0.1),
-            max_tokens=llm_config.get('max_tokens', 1000),
-            timeout=llm_config.get('timeout', 30),
-            max_tokens_per_query=llm_config.get('max_tokens_per_query', 2000),
-            max_queries_per_minute=llm_config.get('max_queries_per_minute', 60),
-            max_cost_per_day=llm_config.get('max_cost_per_day', 100.0),
-            system_prompt=llm_config.get('system_prompt'),
-            few_shot_examples=llm_config.get('few_shot_examples', []),
-            azure_endpoint=llm_config.get('azure_endpoint'),
-            azure_deployment=llm_config.get('azure_deployment'),
-            huggingface_model_id=llm_config.get('huggingface_model_id'),
-            local_model_path=llm_config.get('local_model_path'),
-            enable_function_calling=llm_config.get('enable_function_calling', True),
-            enable_streaming=llm_config.get('enable_streaming', False),
-            retry_attempts=llm_config.get('retry_attempts', 3),
-            retry_delay=llm_config.get('retry_delay', 1.0)
-        )
-        
-        # Cache configuration
-        cache_config = self._get_nested('cache', {})
-        cache = CacheConfig(
-            provider=CacheProvider(cache_config.get('provider', 'in_memory')),
-            query_result_ttl=cache_config.get('query_result_ttl', 3600),
-            schema_ttl=cache_config.get('schema_ttl', 86400),
-            llm_response_ttl=cache_config.get('llm_response_ttl', 7200),
-            max_cache_size_mb=cache_config.get('max_cache_size_mb', 100),
-            max_entry_size_mb=cache_config.get('max_entry_size_mb', 10),
-            eviction_policy=cache_config.get('eviction_policy', 'lru'),
-            redis_host=cache_config.get('redis_host', 'localhost'),
-            redis_port=cache_config.get('redis_port', 6379),
-            redis_password=cache_config.get('redis_password'),
-            redis_db=cache_config.get('redis_db', 0),
-            redis_ssl=cache_config.get('redis_ssl', False),
-            disk_cache_path=cache_config.get('disk_cache_path', 
-                                            str(Path.home() / '.cognidb' / 'cache')),
-            enable_compression=cache_config.get('enable_compression', True),
-            enable_async_writes=cache_config.get('enable_async_writes', True)
-        )
-        
-        # Security configuration
-        security_config = self._get_nested('security', {})
-        security = SecurityConfig(
-            allow_only_select=security_config.get('allow_only_select', True),
-            max_query_complexity=security_config.get('max_query_complexity', 10),
-            allow_subqueries=security_config.get('allow_subqueries', False),
-            allow_unions=security_config.get('allow_unions', False),
-            enable_rate_limiting=security_config.get('enable_rate_limiting', True),
-            rate_limit_per_minute=security_config.get('rate_limit_per_minute', 100),
-            rate_limit_per_hour=security_config.get('rate_limit_per_hour', 1000),
-            enable_access_control=security_config.get('enable_access_control', True),
-            default_user_permissions=security_config.get('default_user_permissions', ['SELECT']),
-            require_authentication=security_config.get('require_authentication', False),
-            enable_audit_logging=security_config.get('enable_audit_logging', True),
-            audit_log_path=security_config.get('audit_log_path', 
-                                             str(Path.home() / '.cognidb' / 'audit.log')),
-            log_query_results=security_config.get('log_query_results', False),
-            encrypt_cache=security_config.get('encrypt_cache', True),
-            encrypt_logs=security_config.get('encrypt_logs', True),
-            encryption_key=security_config.get('encryption_key'),
-            allowed_ip_ranges=security_config.get('allowed_ip_ranges', []),
-            require_ssl=security_config.get('require_ssl', True)
-        )
-        
-        # Create settings
-        return Settings(
-            database=database,
-            llm=llm,
-            cache=cache,
-            security=security,
-            app_name=self._get_nested('app_name', 'CogniDB'),
-            environment=self._get_nested('environment', 'production'),
-            debug=self._get_nested('debug', False),
-            log_level=self._get_nested('log_level', 'INFO'),
-            data_dir=self._get_nested('data_dir', str(Path.home() / '.cognidb')),
-            log_dir=self._get_nested('log_dir', str(Path.home() / '.cognidb' / 'logs')),
-            enable_natural_language=self._get_nested('enable_natural_language', True),
-            enable_query_explanation=self._get_nested('enable_query_explanation', True),
-            enable_query_optimization=self._get_nested('enable_query_optimization', True),
-            enable_auto_indexing=self._get_nested('enable_auto_indexing', False),
-            enable_metrics=self._get_nested('enable_metrics', True),
-            metrics_port=self._get_nested('metrics_port', 9090),
-            enable_tracing=self._get_nested('enable_tracing', True),
-            tracing_endpoint=self._get_nested('tracing_endpoint')
-        )
+        data = self._config_data
+        sections: dict[str, tuple[Any, dict[str, Any], dict[str, Any]]] = {
+            'database': (DatabaseConfig, {'type': DatabaseType}, {'type': 'postgresql'}),
+            'llm': (LLMConfig, {'provider': LLMProvider}, {'provider': 'openai'}),
+            'cache': (CacheConfig, {'provider': CacheProvider}, {}),
+            'security': (SecurityConfig, {}, {}),
+        }
+        built = {
+            name: _build(cls, {**defaults, **self._section(name)}, enums, name)
+            for name, (cls, enums, defaults) in sections.items()
+        }
+        top_level = {k: v for k, v in data.items() if k not in sections}
+        return _build(Settings, {**top_level, **built}, {}, None)
+
+    def _section(self, name: str) -> dict[str, Any]:
+        section = self._config_data.get(name)
+        if section is None:
+            return {}
+        if name == 'database' and isinstance(section, str):
+            return database_from_url(section)
+        if not isinstance(section, Mapping):
+            raise ConfigurationError(f"'{name}' must be a mapping of settings")
+        return dict(section)
+
+    def _merge(self, name: str, values: Mapping[str, Any]) -> None:
+        self._config_data[name] = {**self._section(name), **values}
+
+    def _apply_overrides(self, overrides: Mapping[str, Any]) -> None:
+        for name, value in overrides.items():
+            if name == 'database' and isinstance(value, str):
+                self._config_data[name] = database_from_url(value)
+            elif name in ('database', 'llm', 'cache', 'security'):
+                if not isinstance(value, Mapping):
+                    raise ConfigurationError(f"'{name}' must be a mapping of settings")
+                current = self._section(name)
+                changed = {'database': 'type', 'llm': 'provider'}.get(name, '')
+                if changed in value and current.get(changed) not in (None, value[changed]):
+                    # Another engine or vendor: the old host, model or key cannot apply.
+                    self._config_data[name] = {}
+                self._merge(name, value)
+            else:
+                self._config_data[name] = value
     
     def _get_nested(self, path: str, default: Any = None) -> Any:
         """Get nested configuration value."""
@@ -355,3 +309,61 @@ class ConfigLoader:
             target = target[key]
         
         target[keys[-1]] = value
+
+
+def _build(cls: Any, values: dict[str, Any], enums: dict[str, Any], section: str | None) -> Any:
+    """Construct a settings dataclass, rejecting unknown keys (usually typos)."""
+    known = {f.name for f in fields(cls)}
+    unknown = sorted(set(values) - known)
+    if unknown:
+        where = f" in '{section}'" if section else ""
+        raise ConfigurationError(f"Unknown setting{where}: {', '.join(unknown)}")
+    kwargs = dict(values)
+    for name, enum in enums.items():
+        if name in kwargs and not isinstance(kwargs[name], enum):
+            try:
+                kwargs[name] = enum(str(kwargs[name]).lower())
+            except ValueError:
+                choices = ", ".join(m.value for m in enum)
+                raise ConfigurationError(
+                    f"Invalid {section}.{name}: {kwargs[name]!r} (use one of: {choices})"
+                ) from None
+    return cls(**kwargs)
+
+
+def database_from_url(url: str) -> dict[str, Any]:
+    """Turn ``postgresql://user:pass@host:5432/db`` or ``sqlite:///file.db`` into settings.
+
+    Query parameters such as ``sslmode`` are passed to the driver.
+    """
+    parts = urlsplit(url)
+    scheme = parts.scheme.split("+", 1)[0].lower()
+    options = dict(parse_qsl(parts.query))
+    if scheme == "sqlite":
+        # As in SQLAlchemy: three slashes for a relative path, four for an absolute one.
+        path = unquote(parts.path)
+        if parts.netloc:
+            raise ConfigurationError("Use sqlite:///relative.db or sqlite:////absolute/path.db")
+        return {"type": "sqlite", "database": path[1:] or ":memory:", "options": options}
+    kind = {"postgres": "postgresql", "postgresql": "postgresql", "mysql": "mysql"}.get(scheme)
+    if kind is None:
+        raise ConfigurationError(
+            f"Unsupported database URL scheme: {scheme or '(none)'} "
+            "(use sqlite, postgresql or mysql)"
+        )
+    try:
+        port = parts.port
+    except ValueError:
+        raise ConfigurationError("The database URL has an invalid port") from None
+    settings = {
+        "type": kind,
+        "host": parts.hostname or "localhost",
+        "port": port,
+        "database": unquote(parts.path.lstrip("/")),
+        "username": unquote(parts.username) if parts.username else None,
+        "password": unquote(parts.password) if parts.password else None,
+        "options": options,
+    }
+    if options.get("sslmode") == "disable":
+        settings["ssl_enabled"] = False
+    return {k: v for k, v in settings.items() if v is not None}

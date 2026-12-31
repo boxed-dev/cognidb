@@ -340,10 +340,11 @@ class _Renderer:
         conditions: dict[str, tuple[JoinType, int]] = {}
 
         while joins:
-            join = next((j for j in joins if {j.left_table, j.right_table} & placed), None)
-            if join is None:
+            reachable = [j for j in joins if {j.left_table, j.right_table} & placed]
+            if not reachable:
                 names = ", ".join(sorted({joins[0].left_table, joins[0].right_table}))
                 raise IntentRenderError(f"Join is not connected to the other tables: {names}")
+            join = reachable[0]
             joins.remove(join)
             on = (
                 f"{self._ident(join.left_table)}.{self._ident(join.left_column)} = "

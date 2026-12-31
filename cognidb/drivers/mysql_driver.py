@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import logging
+import ssl
 import time
 from typing import Any
 
-from mysql.connector import Error, pooling
+import mysql.connector
+from mysql.connector import Error
 
 from ..core.exceptions import ConnectionError, ExecutionError
-from .base_driver import BaseDriver
+from .base_driver import BaseDriver, build_rows
 
 logger = logging.getLogger(__name__)
 
@@ -19,7 +21,6 @@ class MySQLDriver(BaseDriver):
     MySQL database driver with security enhancements.
     
     Features:
-    - Connection pooling
     - Parameterized queries only
     - SSL/TLS support
     - Query timeout enforcement
@@ -31,59 +32,54 @@ class MySQLDriver(BaseDriver):
     def __init__(self, config: dict[str, Any]):
         """Initialize MySQL driver."""
         super().__init__(config)
-        self.pool = None
-        
-    def _pool_config(self) -> dict[str, Any]:
-        """Assemble the connection-pool kwargs with TLS enforced when enabled.
+
+    def _connection_config(self) -> dict[str, Any]:
+        """Assemble the connect kwargs, with TLS enforced when enabled.
 
         With SSL on we require a verified certificate *and* hostname identity
         (``ssl_verify_identity``) — no silent downgrade to an unverified channel.
-        With SSL off the connection is cleanly marked ``ssl_disabled`` so the
-        state is explicit rather than implied.
+        With SSL off the connector still encrypts when the server offers it, but
+        nothing is verified. (Refusing TLS outright would also refuse MySQL 8's
+        default login, which will not send a password over plain text.)
         """
         config: dict[str, Any] = {
-            'pool_name': 'cognidb_mysql_pool',
-            'pool_size': self.config.get('pool_size', 5),
             'host': self.config.get('host'),
-            'port': self.config.get('port', 3306),
+            'port': self.config.get('port') or 3306,
             'database': self.config.get('database'),
             'user': self.config.get('username'),
             'password': self.config.get('password'),
-            'autocommit': False,
-            'raise_on_warnings': True,
+            # Each statement is its own transaction. Otherwise the first SELECT pins
+            # a REPEATABLE READ snapshot and later ones never see new rows.
+            'autocommit': True,
             'sql_mode': 'TRADITIONAL',
             'time_zone': '+00:00',
-            'connect_timeout': self.config.get('connection_timeout', 10),
+            'connection_timeout': self.config.get('connection_timeout', 10),
         }
 
         if self.config.get('ssl_enabled'):
             config['ssl_disabled'] = False
             config['ssl_verify_cert'] = True
             config['ssl_verify_identity'] = True
-            if self.config.get('ssl_ca_cert'):
-                config['ca'] = self.config['ssl_ca_cert']
+            # Verification needs a CA file; the system's covers hosted databases.
+            ca = self.config.get('ssl_ca_cert') or ssl.get_default_verify_paths().cafile
+            if ca:
+                config['ssl_ca'] = ca
             if self.config.get('ssl_client_cert'):
-                config['cert'] = self.config['ssl_client_cert']
+                config['ssl_cert'] = self.config['ssl_client_cert']
             if self.config.get('ssl_client_key'):
-                config['key'] = self.config['ssl_client_key']
-        else:
-            config['ssl_disabled'] = True
+                config['ssl_key'] = self.config['ssl_client_key']
 
         return config
 
     def connect(self) -> None:
         """Establish connection to MySQL database."""
         try:
-            pool_config = self._pool_config()
-
-            # Create connection pool
-            self.pool = pooling.MySQLConnectionPool(**pool_config)
-            
-            # Test connection
-            self.connection = self.pool.get_connection()
+            self.connection = mysql.connector.connect(**self._connection_config())
             self._connection_time = time.time()
+            if self.config.get('read_only'):
+                self.connection.cmd_query("SET SESSION TRANSACTION READ ONLY")
             
-            logger.info(f"Connected to MySQL database: {self.config['database']}")
+            logger.info(f"Connected to MySQL database: {self.config.get('database')}")
             
         except Error as e:
             logger.error(f"MySQL connection failed: {str(e)}")
@@ -100,17 +96,13 @@ class MySQLDriver(BaseDriver):
             finally:
                 self.connection = None
                 self._connection_time = None
-    
-    def _create_connection(self):
-        """Get connection from pool."""
-        if not self.pool:
-            raise ConnectionError("Connection pool not initialized")
-        return self.pool.get_connection()
-    
-    def _close_connection(self):
-        """Return connection to pool."""
-        if self.connection:
-            self.connection.close()
+
+    def _ensure_connected(self) -> None:
+        if self.connection is not None and self.connection.is_connected():
+            return
+        if self._in_transaction:
+            raise ConnectionError("Connection lost during a transaction")
+        self.connect()
     
     def _execute_with_timeout(self,
                             query: str,
@@ -123,52 +115,38 @@ class MySQLDriver(BaseDriver):
         the ``fetchall()``-then-slice DoS is killed at the fetch. Params are
         handed to ``cursor.execute`` unchanged (DBAPI binding, never formatted).
         """
-        cursor = None
         max_results = int(self.config.get('max_result_size', 10000))
-
+        self._ensure_connected()
+        cursor = None
         try:
-            # Get connection from pool if needed
-            if not self.connection or not self.connection.is_connected():
-                self.connection = self._create_connection()
-
-            if self._returns_rows(query):
-                # MAX_EXECUTION_TIME (ms) bounds SELECT runtime server-side.
+            streams = self._returns_rows(query)
+            if streams:
+                # Bound SELECT runtime (ms) and, unless the query has its own LIMIT,
+                # row count on the server.
                 timeout = int(self.config.get('query_timeout', 30))
                 self.connection.cmd_query(
-                    f"SET SESSION MAX_EXECUTION_TIME={timeout * 1000}"
+                    f"SET SESSION MAX_EXECUTION_TIME={timeout * 1000}, "
+                    f"SESSION SQL_SELECT_LIMIT={max_results + 1}"
                 )
-
-                # Unbuffered cursor: rows stream from the server on demand.
-                cursor = self.connection.cursor(dictionary=True, buffered=False)
-                if params is not None:
-                    cursor.execute(query, params)
-                else:
-                    cursor.execute(query)
-
-                # Pull one past the cap so truncation is detectable, never more.
-                rows = cursor.fetchmany(max_results + 1)
-                if len(rows) > max_results:
-                    logger.warning(
-                        "Result truncated to max_result_size=%d rows", max_results
-                    )
-                    rows = rows[:max_results]
-                return list(rows)
-
-            # Non-row-returning: buffered cursor + affected-row count.
-            cursor = self.connection.cursor(dictionary=True, buffered=True)
+            # Unbuffered for reads: rows stream from the server on demand.
+            cursor = self.connection.cursor(buffered=not streams)
             if params is not None:
                 cursor.execute(query, params)
             else:
                 cursor.execute(query)
-            self.connection.commit()
-            return [{'affected_rows': cursor.rowcount}]
+            if cursor.description is None:
+                return [{'affected_rows': cursor.rowcount}]
+
+            # Pull one past the cap so truncation is detectable, never more.
+            rows = cursor.fetchmany(max_results + 1)
+            result = build_rows([d[0] for d in cursor.description], rows, max_results)
+            if result.truncated:
+                # Unread rows would make the next query on this connection fail.
+                while cursor.fetchmany(1000):
+                    pass
+            return result
 
         except Error as e:
-            try:
-                if self.connection:
-                    self.connection.rollback()
-            except Exception:  # noqa: S110  # pragma: no cover - rollback best-effort
-                pass
             # Full detail to the driver log only; the caller gets a generic
             # message so raw DB internals never leak.
             logger.debug("MySQL execution failed: %s", e, exc_info=True)
@@ -177,80 +155,58 @@ class MySQLDriver(BaseDriver):
             if cursor is not None:
                 try:
                     cursor.close()
-                except Exception:  # noqa: S110  # pragma: no cover - cursor close best-effort
-                    pass
-    
+                except Error:
+                    logger.debug("cursor close failed", exc_info=True)
+
     def _fetch_schema_impl(self) -> dict[str, dict[str, str]]:
         """Fetch MySQL schema using INFORMATION_SCHEMA."""
-        query = """
-        SELECT 
-            TABLE_NAME,
-            COLUMN_NAME,
-            DATA_TYPE,
-            IS_NULLABLE,
-            COLUMN_KEY,
-            COLUMN_DEFAULT,
-            EXTRA
+        self._ensure_connected()
+        columns_query = """
+        SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY
         FROM INFORMATION_SCHEMA.COLUMNS
-        WHERE TABLE_SCHEMA = %s
+        WHERE TABLE_SCHEMA = DATABASE()
         ORDER BY TABLE_NAME, ORDINAL_POSITION
         """
-        
-        cursor = None
-        try:
-            cursor = self.connection.cursor(dictionary=True)
-            cursor.execute(query, (self.config['database'],))
-            
-            schema = {}
-            for row in cursor:
-                table_name = row['TABLE_NAME']
-                if table_name not in schema:
-                    schema[table_name] = {}
-                
-                # Build column info
-                col_type = row['DATA_TYPE']
-                if row['IS_NULLABLE'] == 'NO':
-                    col_type += ' NOT NULL'
-                if row['COLUMN_KEY'] == 'PRI':
-                    col_type += ' PRIMARY KEY'
-                if row['EXTRA']:
-                    col_type += f" {row['EXTRA']}"
-                
-                schema[table_name][row['COLUMN_NAME']] = col_type
-            
-            # Fetch indexes
-            self._fetch_indexes(schema, cursor)
-            
-            return schema
-            
-        finally:
-            if cursor:
-                cursor.close()
-    
-    def _fetch_indexes(self, schema: dict[str, dict[str, str]], cursor):
-        """Fetch index information."""
-        query = """
-        SELECT 
-            TABLE_NAME,
-            INDEX_NAME,
-            GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) as COLUMNS
+        keys_query = """
+        SELECT TABLE_NAME, COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
+        FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE
+        WHERE TABLE_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME IS NOT NULL
+        """
+        indexes_query = """
+        SELECT TABLE_NAME, INDEX_NAME, GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX)
         FROM INFORMATION_SCHEMA.STATISTICS
-        WHERE TABLE_SCHEMA = %s AND INDEX_NAME != 'PRIMARY'
+        WHERE TABLE_SCHEMA = DATABASE() AND INDEX_NAME != 'PRIMARY'
         GROUP BY TABLE_NAME, INDEX_NAME
         """
-        
-        cursor.execute(query, (self.config['database'],))
-        
-        for row in cursor:
-            table_name = row['TABLE_NAME']
-            if table_name in schema:
-                index_key = f"{table_name}_indexes"
-                if index_key not in schema:
-                    schema[index_key] = []
-                schema[index_key].append(f"{row['INDEX_NAME']} ({row['COLUMNS']})")
+        schema: dict[str, dict[str, str]] = {}
+        indexes: dict[str, list[str]] = {}
+        cursor = self.connection.cursor(buffered=True)
+        try:
+            cursor.execute(columns_query)
+            for table, column, column_type, nullable, key in cursor.fetchall():
+                col_type = column_type.decode() if isinstance(column_type, bytes) else column_type
+                if nullable == 'NO':
+                    col_type += ' NOT NULL'
+                if key == 'PRI':
+                    col_type += ' PRIMARY KEY'
+                schema.setdefault(table, {})[column] = col_type
+
+            cursor.execute(keys_query)
+            for table, column, ref_table, ref_column in cursor.fetchall():
+                if column in schema.get(table, {}):
+                    schema[table][column] += f' REFERENCES {ref_table}({ref_column})'
+
+            cursor.execute(indexes_query)
+            for table, index, columns in cursor.fetchall():
+                indexes.setdefault(table, []).append(f"{index} ({columns})")
+        finally:
+            cursor.close()
+        self.indexes = indexes
+        return schema
     
     def _begin_transaction(self):
         """Begin a transaction."""
+        self._ensure_connected()
         self.connection.start_transaction()
     
     def _commit_transaction(self):
@@ -259,7 +215,8 @@ class MySQLDriver(BaseDriver):
     
     def _rollback_transaction(self):
         """Rollback a transaction."""
-        self.connection.rollback()
+        if self.connection is not None and self.connection.is_connected():
+            self.connection.rollback()
     
     def _get_driver_info(self) -> dict[str, Any]:
         """Get MySQL-specific information."""

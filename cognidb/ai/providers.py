@@ -16,6 +16,11 @@ class LLMProvider(ABC):
     def __init__(self, config: LLMConfig):
         self.config = config
         self.name = self.__class__.__name__
+
+    def _sampling(self, temperature: float | None) -> dict[str, Any]:
+        """Transformers arguments: greedy unless a temperature above zero is set."""
+        chosen = self.config.temperature if temperature is None else temperature
+        return {"do_sample": True, "temperature": chosen} if chosen else {"do_sample": False}
     
     @abstractmethod
     def generate(self, 
@@ -36,57 +41,85 @@ class LLMProvider(ABC):
 
 
 class OpenAIProvider(LLMProvider):
-    """OpenAI provider implementation."""
+    """OpenAI, or any server that speaks its Chat Completions protocol (``base_url``)."""
     
     def __init__(self, config: LLMConfig):
         super().__init__(config)
         self.name = "OpenAI"
-        
         try:
-            from openai import OpenAI
-            self.client = OpenAI(
-                api_key=config.api_key,
-                timeout=config.timeout,
-                max_retries=config.retry_attempts
-            )
+            self.client = self._create_client()
         except ImportError:
             raise CogniDBError(
-                "openai package required. Install with: pip install openai"
+                "openai package required. Install with: pip install 'cognidb[openai]'"
             ) from None
+
+    def _create_client(self) -> Any:
+        from openai import OpenAI
+
+        return OpenAI(
+            # Local servers ignore the key, but the SDK insists on one.
+            api_key=self.config.api_key or "not-needed",
+            base_url=self.config.base_url,
+            timeout=self.config.timeout,
+            max_retries=self.config.retry_attempts,
+        )
+
+    @property
+    def _model(self) -> str | None:
+        return self.config.model_name
+
+    def _request(
+        self,
+        prompt: str,
+        system_prompt: str | None,
+        max_tokens: int | None,
+        temperature: float | None,
+    ) -> dict[str, Any]:
+        messages = [{"role": "user", "content": prompt}]
+        if system_prompt:
+            messages.insert(0, {"role": "system", "content": system_prompt})
+        # OpenAI's newer models refuse `max_tokens`; compatible servers often know
+        # nothing else.
+        limit = "max_tokens" if self.config.base_url else "max_completion_tokens"
+        request: dict[str, Any] = {
+            "model": self._model,
+            "messages": messages,
+            limit: max_tokens or self.config.max_tokens,
+        }
+        chosen = self.config.temperature if temperature is None else temperature
+        if chosen is not None:
+            request["temperature"] = chosen
+        return request
     
     def generate(self, 
                 prompt: str,
                 system_prompt: str | None = None,
                 max_tokens: int | None = None,
                 temperature: float | None = None) -> dict[str, Any]:
-        """Generate response using OpenAI API."""
-        messages = []
-        
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-        
-        messages.append({"role": "user", "content": prompt})
-        
+        """Generate response using the Chat Completions API."""
         try:
             response = self.client.chat.completions.create(
-                model=self.config.model_name,
-                messages=messages,
-                max_tokens=max_tokens or self.config.max_tokens,
-                temperature=temperature or self.config.temperature,
-                n=1
+                **self._request(prompt, system_prompt, max_tokens, temperature)
             )
-            
-            return {
-                'content': response.choices[0].message.content,
-                'model': response.model,
-                'usage': {
-                    'prompt_tokens': response.usage.prompt_tokens,
-                    'completion_tokens': response.usage.completion_tokens,
-                    'total_tokens': response.usage.total_tokens
-                }
-            }
         except Exception as e:
-            raise CogniDBError(f"OpenAI API error: {str(e)}") from e
+            raise CogniDBError(f"{self.name} API error: {str(e)}") from e
+
+        choice = response.choices[0]
+        if not choice.message.content:
+            reason = getattr(choice.message, "refusal", None) or choice.finish_reason
+            raise CogniDBError(f"{self.name} returned no text ({reason})")
+        if choice.finish_reason == "length":
+            raise CogniDBError(f"{self.name} hit max_tokens before finishing; raise llm.max_tokens")
+        usage = response.usage  # compatible servers may leave it out
+        return {
+            'content': choice.message.content,
+            'model': response.model or self._model,
+            'usage': {
+                'prompt_tokens': usage.prompt_tokens if usage else 0,
+                'completion_tokens': usage.completion_tokens if usage else 0,
+                'total_tokens': usage.total_tokens if usage else 0
+            }
+        }
     
     def stream_generate(self,
                        prompt: str,
@@ -94,29 +127,41 @@ class OpenAIProvider(LLMProvider):
                        system_prompt: str | None = None,
                        max_tokens: int | None = None,
                        temperature: float | None = None):
-        """Stream generation with OpenAI."""
-        messages = []
-        
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-        
-        messages.append({"role": "user", "content": prompt})
-        
+        """Stream generation, passing each piece of text to ``callback``."""
         try:
             stream = self.client.chat.completions.create(
-                model=self.config.model_name,
-                messages=messages,
-                max_tokens=max_tokens or self.config.max_tokens,
-                temperature=temperature or self.config.temperature,
-                stream=True
+                **self._request(prompt, system_prompt, max_tokens, temperature), stream=True
             )
-            
             for chunk in stream:
-                if chunk.choices[0].delta.content:
+                if chunk.choices and chunk.choices[0].delta.content:
                     callback(chunk.choices[0].delta.content)
-                    
         except Exception as e:
-            raise CogniDBError(f"OpenAI streaming error: {str(e)}") from e
+            raise CogniDBError(f"{self.name} streaming error: {str(e)}") from e
+
+
+class AzureOpenAIProvider(OpenAIProvider):
+    """Azure OpenAI: the same protocol, addressed by endpoint and deployment."""
+    
+    def __init__(self, config: LLMConfig):
+        if not config.azure_endpoint or not config.azure_deployment:
+            raise CogniDBError("Azure endpoint and deployment required")
+        super().__init__(config)
+        self.name = "AzureOpenAI"
+
+    def _create_client(self) -> Any:
+        from openai import AzureOpenAI
+
+        return AzureOpenAI(
+            api_key=self.config.api_key,
+            api_version="2024-10-21",
+            azure_endpoint=self.config.azure_endpoint or "",
+            timeout=self.config.timeout,
+            max_retries=self.config.retry_attempts,
+        )
+
+    @property
+    def _model(self) -> str | None:
+        return self.config.azure_deployment
 
 
 class AnthropicProvider(LLMProvider):
@@ -128,103 +173,56 @@ class AnthropicProvider(LLMProvider):
         
         try:
             from anthropic import Anthropic
-            self.client = Anthropic(
-                api_key=config.api_key,
-                timeout=config.timeout,
-                max_retries=config.retry_attempts
-            )
         except ImportError:
             raise CogniDBError(
-                "anthropic package required. Install with: pip install anthropic"
+                "anthropic package required. Install with: pip install 'cognidb[anthropic]'"
             ) from None
+        self.client = Anthropic(
+            api_key=config.api_key,
+            base_url=config.base_url,
+            timeout=config.timeout,
+            max_retries=config.retry_attempts
+        )
     
     def generate(self, 
                 prompt: str,
                 system_prompt: str | None = None,
                 max_tokens: int | None = None,
                 temperature: float | None = None) -> dict[str, Any]:
-        """Generate response using Anthropic API."""
+        """Generate response using Anthropic API.
+
+        ``temperature`` is accepted for interface compatibility but not sent: the API
+        rejects sampling parameters.
+        """
+        request: dict[str, Any] = {
+            "model": self.config.model_name,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": max_tokens or self.config.max_tokens,
+        }
+        if system_prompt:  # an explicit None is an error, not "no system prompt"
+            request["system"] = system_prompt
         try:
-            response = self.client.messages.create(
-                model=self.config.model_name,
-                system=system_prompt if system_prompt else None,
-                messages=[{"role": "user", "content": prompt}],
-                max_tokens=max_tokens or self.config.max_tokens,
-                temperature=temperature or self.config.temperature
-            )
-            
-            # Extract text content
-            content = response.content[0].text if response.content else ""
-            
-            return {
-                'content': content,
-                'model': response.model,
-                'usage': {
-                    'prompt_tokens': response.usage.input_tokens,
-                    'completion_tokens': response.usage.output_tokens,
-                    'total_tokens': response.usage.input_tokens + response.usage.output_tokens
-                }
-            }
+            response = self.client.messages.create(**request)
         except Exception as e:
             raise CogniDBError(f"Anthropic API error: {str(e)}") from e
 
-
-class AzureOpenAIProvider(LLMProvider):
-    """Azure OpenAI provider implementation."""
-    
-    def __init__(self, config: LLMConfig):
-        super().__init__(config)
-        self.name = "AzureOpenAI"
-        
-        if not config.azure_endpoint or not config.azure_deployment:
-            raise CogniDBError("Azure endpoint and deployment required")
-        
-        try:
-            from openai import AzureOpenAI
-            self.client = AzureOpenAI(
-                api_key=config.api_key,
-                api_version="2024-02-01",
-                azure_endpoint=config.azure_endpoint,
-                timeout=config.timeout,
-                max_retries=config.retry_attempts
-            )
-        except ImportError:
-            raise CogniDBError(
-                "openai package required. Install with: pip install openai"
-            ) from None
-    
-    def generate(self, 
-                prompt: str,
-                system_prompt: str | None = None,
-                max_tokens: int | None = None,
-                temperature: float | None = None) -> dict[str, Any]:
-        """Generate response using Azure OpenAI."""
-        messages = []
-        
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-        
-        messages.append({"role": "user", "content": prompt})
-        
-        try:
-            response = self.client.chat.completions.create(
-                model=self.config.azure_deployment,
-                messages=messages,
-                max_tokens=max_tokens or self.config.max_tokens,
-                temperature=temperature or self.config.temperature
-            )
-            
-            return {
-                'content': response.choices[0].message.content,
-                'model': self.config.azure_deployment,
-                'usage': {
-                    'prompt_tokens': response.usage.prompt_tokens,
-                    'completion_tokens': response.usage.completion_tokens,
-                    'total_tokens': response.usage.total_tokens
-                }
+        # Thinking blocks can come before the text.
+        content = "".join(b.text for b in response.content if b.type == "text")
+        if response.stop_reason == "refusal":
+            raise CogniDBError("Anthropic declined this request")
+        if response.stop_reason == "max_tokens":
+            raise CogniDBError("Anthropic hit max_tokens before finishing; raise llm.max_tokens")
+        if not content:
+            raise CogniDBError(f"Anthropic returned no text ({response.stop_reason})")
+        return {
+            'content': content,
+            'model': response.model,
+            'usage': {
+                'prompt_tokens': response.usage.input_tokens,
+                'completion_tokens': response.usage.output_tokens,
+                'total_tokens': response.usage.input_tokens + response.usage.output_tokens
             }
-        except Exception as e:
-            raise CogniDBError(f"Azure OpenAI API error: {str(e)}") from e
+        }
 
 
 class HuggingFaceProvider(LLMProvider):
@@ -274,8 +272,7 @@ class HuggingFaceProvider(LLMProvider):
             outputs = self.pipeline(
                 full_prompt,
                 max_new_tokens=max_tokens or self.config.max_tokens,
-                temperature=temperature or self.config.temperature,
-                do_sample=True,
+                **self._sampling(temperature),
                 return_full_text=False
             )
             
@@ -333,8 +330,7 @@ class LocalProvider(LLMProvider):
             from llama_cpp import Llama
             self.model = Llama(
                 model_path=self.config.local_model_path,
-                n_ctx=2048,
-                n_threads=8
+                n_ctx=0  # the model's own context size; 2048 cannot hold a schema
             )
             self.model_type = 'llamacpp'
         except ImportError:
@@ -382,8 +378,8 @@ class LocalProvider(LLMProvider):
             output = self.model(
                 full_prompt,
                 max_tokens=max_tokens or self.config.max_tokens,
-                temperature=temperature or self.config.temperature,
-                stop=["</s>", "\n\n"]
+                temperature=self._sampling(temperature).get("temperature", 0.0),
+                stop=["</s>"]
             )
             
             return {
@@ -405,14 +401,13 @@ class LocalProvider(LLMProvider):
             full_prompt = f"{system_prompt}\n\n{prompt}"
         
         try:
-            inputs = self.tokenizer(full_prompt, return_tensors="pt")
+            inputs = self.tokenizer(full_prompt, return_tensors="pt").to(self.model.device)
             input_tokens = inputs['input_ids'].shape[1]
             
             outputs = self.model.generate(
-                inputs['input_ids'],
+                **inputs,
                 max_new_tokens=max_tokens or self.config.max_tokens,
-                temperature=temperature or self.config.temperature,
-                do_sample=True
+                **self._sampling(temperature)
             )
             
             generated_text = self.tokenizer.decode(

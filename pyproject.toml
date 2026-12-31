@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cognidb"
-version = "4.0.0"
+dynamic = ["version"]
 description = "Secure Natural Language Database Interface"
 readme = "Readme.md"
 requires-python = ">=3.10"
@@ -35,8 +35,8 @@ postgres = ["psycopg2-binary>=2.9.9"]
 mysql = ["mysql-connector-python>=8.0.33"]
 # LLM providers: each is imported lazily inside its provider class, so the
 # core package works without any of them installed.
-openai = ["openai>=1.0.0"]
-anthropic = ["anthropic>=0.8.0"]
+openai = ["openai>=1.50.0"]
+anthropic = ["anthropic>=0.40.0"]
 huggingface = ["transformers>=4.35.0", "torch>=2.0.0"]
 local = ["llama-cpp-python>=0.2.0"]
 # Secrets-manager backends: each is imported lazily by cognidb.config.secrets.
@@ -46,8 +46,8 @@ azure = ["azure-identity>=1.14.0", "azure-keyvault-secrets>=4.7.0"]
 all = [
   "psycopg2-binary>=2.9.9",
   "mysql-connector-python>=8.0.33",
-  "openai>=1.0.0",
-  "anthropic>=0.8.0",
+  "openai>=1.50.0",
+  "anthropic>=0.40.0",
   "transformers>=4.35.0",
   "torch>=2.0.0",
   "llama-cpp-python>=0.2.0",
@@ -78,6 +78,9 @@ security = ["bandit>=1.7", "pip-audit>=2.7"]
 Homepage = "https://github.com/boxed-dev/cognidb"
 Repository = "https://github.com/boxed-dev/cognidb"
 Issues = "https://github.com/boxed-dev/cognidb/issues"
+
+[tool.setuptools.dynamic]
+version = { attr = "cognidb.__version__" }
 
 [tool.setuptools.packages.find]
 include = ["cognidb*"]
