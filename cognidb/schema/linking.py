@@ -45,12 +45,13 @@ def link_schema(
     limit = min(top_k, max_tables)
     chosen = [name for _, name in scored[:limit]]
     # Fill the remaining room with tables one foreign key away, so joins are possible.
-    for name in list(chosen):
-        for other in _neighbours(name, full_schema):
-            if len(chosen) >= limit:
-                break
-            if other not in chosen:
-                chosen.append(other)
+    if len(chosen) < limit:
+        references = {t: _references(entry) for t, entry in full_schema.items()}
+        for name in list(chosen):
+            outgoing = [t for t in full_schema if t in references[name]]
+            incoming = [t for t in full_schema if name in references[t]]
+            chosen += [t for t in outgoing + incoming if t not in chosen]
+        chosen = chosen[:limit]
     return {n: full_schema[n] for n in chosen}, "linked"
 
 
@@ -106,14 +107,9 @@ def _references(entry: Any) -> set[str]:
         m.group(1)
         for column_type in _columns(entry).values()
         if isinstance(column_type, str)
+        and "REFERENCES" in column_type
         and (m := re.search(r"REFERENCES ([^(]+)\(", column_type))
     }
-
-
-def _neighbours(name: str, schema: dict[str, Any]) -> list[str]:
-    outgoing = [t for t in schema if t in _references(schema[name])]
-    incoming = [t for t in schema if name in _references(schema[t])]
-    return outgoing + incoming
 
 
 def _is_nested_columns(cols: dict) -> bool:
