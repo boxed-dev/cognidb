@@ -57,7 +57,12 @@ def llm_server():
                 self._reply(400, {"type": "error", "error": {
                     "type": "invalid_request_error", "message": problem}})
                 return
-            answer = state.answer(body["messages"][-1]["content"])
+            try:
+                answer = state.answer(body["messages"][-1]["content"])
+            except RuntimeError as e:
+                self._reply(401, {"type": "error", "error": {
+                    "type": "authentication_error", "message": str(e)}})
+                return
             text = answer if isinstance(answer, str) else json.dumps(answer)
             if self.path.endswith("/messages"):
                 self._reply(200, {

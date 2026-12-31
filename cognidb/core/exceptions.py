@@ -27,6 +27,15 @@ class TranslationError(CogniDBError):
     pass
 
 
+class ModelError(CogniDBError):
+    """The model provider refused or failed a request.
+
+    The message can quote the provider, including parts of keys and account names, so
+    it belongs in the log and not in an answer to an end user.
+    """
+    pass
+
+
 class IntentError(TranslationError):
     """The model answered, but its query intent cannot be used as given.
 

@@ -15,6 +15,7 @@ import time
 from collections import deque
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from . import __version__ as __version__
 from .ai import LLMManager, QueryGenerator
@@ -279,6 +280,11 @@ class CogniDB:
 
     def _create_generator(self) -> QueryGenerator:
         cache = self.settings.cache
+        url = urlsplit(self.settings.llm.base_url or "")
+        if url.scheme == "http" and url.hostname not in ("localhost", "127.0.0.1", "::1"):
+            logger.warning(
+                "llm.base_url uses http: the API key and questions are sent unencrypted"
+            )
         self.llm_manager = LLMManager(
             self.settings.llm,
             cache_provider=InMemoryCache() if cache.llm_response_ttl > 0 else None,

@@ -32,6 +32,12 @@ Full write-up (assets, mitigations, honest non-goals): [docs/threat-model.md](do
   them. Operations are checked per table, and functions CogniDB does not know are refused.
 - **Not enforced**: `row_filter` (such a table is refused; use row-level security) and
   `max_execution_time` (use `query_timeout`).
+- **System tables** (`pg_*`, `information_schema`, `mysql.*`, `sqlite_*`), server variables and
+  introspection functions are refused.
+- **What leaves your systems**: the model provider receives the question, table and column
+  names and types, your few-shot examples, and, for a repair, the database's message about the
+  statement. It never receives rows. The audit file holds questions and is readable by its
+  owner only; protect and rotate it.
 - **Read-only session**: the `CogniDB` client opens read-only database sessions in read mode.
 - Audit logging hooks; drivers use streaming row caps, statement timeouts, verified TLS,
   and non-leaking error messages.

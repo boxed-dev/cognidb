@@ -164,7 +164,12 @@ def test_access_control_hides_and_protects(database, llm):
         llm.answer = lambda prompt: {
             "query_type": "SELECT", "tables": ["customers"], "columns": ["ssn"]}
         denied = db.query("show ssn", user_id="ann")
-        assert not denied["success"] and "Access denied to column" in denied["error"]
+        llm.answer = lambda prompt: {
+            "query_type": "SELECT", "tables": ["customers"], "columns": ["zzz"]}
+        missing = db.query("show zzz", user_id="ann")
+        # The same answer, so nobody can find out which hidden columns exist.
+        assert denied["error"] == "Unknown column: ssn"
+        assert missing["error"] == "Unknown column: zzz"
         assert not db.query("anything")["success"]  # no identity
         assert not db.query("anything", user_id="stranger")["success"]
 
@@ -199,6 +204,30 @@ def test_native_api_contract_of_openai(tmp_path, llm, monkeypatch):
         assert stats["daily_cost"] == pytest.approx((1000 * 2 + 100 * 10) / 1e6)
         db.query("how many?")
         assert len(llm.requests) == 1  # answered from the cache
+
+
+def test_system_tables_are_out_of_reach(database, llm):
+    """This once returned password hashes to anyone whose question named the table."""
+    names = ("pg_catalog.pg_authid", "pg_authid", "mysql.user", "information_schema.tables",
+             "sqlite_master")
+    with client(database, llm) as db:
+        for name in names:
+            llm.answer = lambda prompt, name=name: {"query_type": "SELECT", "tables": [name]}
+            result = db.query(f"show {name}")
+            assert not result["success"] and result["results"] == []
+
+
+def test_provider_errors_stay_in_the_log(tmp_path, llm, caplog):
+    sqlite3.connect(tmp_path / "a.db").execute("CREATE TABLE t (id INTEGER)")
+
+    def refuse(prompt):
+        raise RuntimeError("Incorrect API key provided: sk-pr***f3Qa for org-Ab12")
+
+    llm.answer = refuse
+    with client(f"sqlite:///{tmp_path}/a.db", llm, "anthropic", ) as db:
+        result = db.query("how many?", explain=True)
+    assert "language model request failed" in result["error"]
+    assert "org-Ab12" not in str(result) and "org-Ab12" in caplog.text
 
 
 def test_missing_sqlite_file_is_an_error_not_an_empty_database(tmp_path, llm):

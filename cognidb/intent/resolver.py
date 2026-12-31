@@ -40,30 +40,29 @@ def resolve_intent(
     intent: QueryIntent,
     schema: Mapping[str, Any],
     *,
-    visible: Mapping[str, Any] | None = None,
+    expand_star: bool = False,
 ) -> QueryIntent:
     """Return a copy of ``intent`` whose names match ``schema`` exactly.
 
     Args:
         intent: the intent to check.
-        schema: every table the connection can see. An empty schema skips the check.
-        visible: the part of it the caller may read, used only to expand ``*``.
+        schema: the tables and columns the caller may use. An empty schema skips the check.
+        expand_star: replace ``*`` by the columns in ``schema``, for a caller who may not
+            read all of them.
 
     Raises:
         IntentError: for a table or column that does not exist or is ambiguous.
     """
     if not schema:
         return intent
-    return _IntentResolver(intent, schema, schema if visible is None else visible).resolve()
+    return _IntentResolver(intent, schema, expand_star).resolve()
 
 
 class _IntentResolver:
-    def __init__(
-        self, intent: QueryIntent, schema: Mapping[str, Any], visible: Mapping[str, Any]
-    ):
+    def __init__(self, intent: QueryIntent, schema: Mapping[str, Any], expand_star: bool):
         self.intent = intent
         self.schema = schema
-        self.visible = visible
+        self.expand_star = expand_star
         self.tables = [self._table(t) for t in intent.tables]
         self.joins = [
             replace(j, left_table=self._table(j.left_table), right_table=self._table(j.right_table))
@@ -111,8 +110,6 @@ class _IntentResolver:
         found = _lookup(name, self.schema)
         if found is not None:
             return found
-        if "." in name:
-            return name  # another schema: the database and the ACL decide
         raise IntentError(f"Unknown table: {name}")
 
     def _projection(self, col: Column) -> list[Column]:
@@ -126,16 +123,12 @@ class _IntentResolver:
         if self.intent.aggregations or self.intent.query_type == QueryType.COUNT:
             return [col]
         tables = [self._table(col.table)] if col.table else self.used
-        restricted = any(
-            len(table_columns(self.visible.get(t))) < len(table_columns(self.schema.get(t)))
-            for t in tables
-        )
-        if not restricted and len(self.used) == 1:
+        if not self.expand_star and len(self.used) == 1:
             return [col]
         expanded = [
             Column(name, table if len(self.used) > 1 else None)
             for table in tables
-            for name in table_columns(self.visible.get(table))
+            for name in table_columns(self.schema.get(table))
         ]
         return expanded or [col]
 
@@ -161,8 +154,6 @@ class _IntentResolver:
             col.name.lower() in self.outputs or AGGREGATE_CALL_RE.fullmatch(col.name)
         ):
             return col
-        if any(t not in self.schema for t in self.used):
-            return col  # a table from another schema might own it
         owners = [
             (t, name)
             for t in self.used
@@ -174,7 +165,9 @@ class _IntentResolver:
             choices = " or ".join(f"{t}.{n}" for t, n in owners)
             raise IntentError(f"Ambiguous column {col.name}: use {choices}")
         table, name = owners[0]
-        return replace(col, name=name, table=table if len(owners) > 1 else None)
+        # Named in full as soon as there is a join: a column the caller may not see can
+        # make a bare name ambiguous to the database.
+        return replace(col, name=name, table=table if len(self.used) > 1 else None)
 
     def _joined_on(self, name: str) -> bool:
         """True when every join equates this column, so any owner gives the same value."""

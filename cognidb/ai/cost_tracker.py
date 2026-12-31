@@ -329,6 +329,7 @@ class CostTracker:
         temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
+            temporary.touch(mode=0o600)
             temporary.write_text(json.dumps(self.usage_data, indent=2), encoding='utf-8')
             temporary.replace(path)
         except OSError as e:

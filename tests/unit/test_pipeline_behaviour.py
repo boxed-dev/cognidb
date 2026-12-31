@@ -154,6 +154,15 @@ def test_audit_file_is_private(driver, tmp_path):
     assert json.loads(path.read_text())["success"] is True
 
 
+def test_log_lines_cannot_be_forged_and_omit_the_question(driver, caplog):
+    with caplog.at_level("INFO", logger="cognidb"):
+        raw(driver, "SELECT id FROM t", enable_audit=True).run(
+            "my salary is 5", user_id="ann\nAUDIT user='root' success=True")
+    lines = caplog.text.splitlines()
+    assert sum("AUDIT user=" in line for line in lines) == 1
+    assert "salary" not in caplog.text
+
+
 def test_small_schema_is_sent_whole_and_large_one_follows_foreign_keys():
     small = {"customers": {"id": "int"}, "orders": {"total": "int"}}
     assert link_schema("customers by revenue", small) == (small, "full")

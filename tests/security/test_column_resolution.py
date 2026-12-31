@@ -118,6 +118,36 @@ def test_read_mode_refuses_side_effects(sql, dialect):
         analyze(sql, dialect=dialect, allowed_operations=READ)
 
 
+@pytest.mark.parametrize("sql,dialect", [
+    ("SELECT rolpassword FROM pg_authid", "postgres"),
+    ("SELECT passwd FROM pg_catalog.pg_shadow", "postgres"),
+    ("SELECT id FROM orders WHERE EXISTS (SELECT 1 FROM pg_stat_activity)", "postgres"),
+    ("WITH s AS (SELECT * FROM pg_settings) SELECT * FROM s", "postgres"),
+    ("SELECT table_name FROM information_schema.tables", "postgres"),
+    ("SELECT current_setting('data_directory')", "postgres"),
+    ("SELECT pg_get_viewdef('v')", "postgres"),
+    ("SELECT authentication_string FROM mysql.user", "mysql"),
+    ("SELECT * FROM INFORMATION_SCHEMA.PROCESSLIST", "mysql"),
+    ("SELECT @@secure_file_priv", "mysql"),
+    ("SELECT sql FROM sqlite_master", "sqlite"),
+    ("SELECT sql FROM main.SQLITE_SCHEMA", "sqlite"),
+    ("SELECT * FROM pragma_table_info('users')", "sqlite"),
+    ("SELECT rolpassword FROM pg_authid", None),
+])
+def test_system_tables_are_refused(sql, dialect):
+    with pytest.raises(GuardError):
+        analyze(sql, dialect=dialect, allowed_operations=READ, schema=SCHEMA)
+
+
+def test_an_application_table_may_look_like_a_system_table():
+    schema = {"pg_notes": {"id": "int"}}
+    assert analyze("SELECT id FROM pg_notes", dialect="postgres", allowed_operations=READ,
+                   schema=schema).tables
+    with pytest.raises(GuardError):
+        analyze("SELECT id FROM pg_catalog.pg_notes", dialect="postgres",
+                allowed_operations=READ, schema=schema)
+
+
 def test_batches_keep_every_statements_columns():
     result = analyze(
         "SELECT ssn FROM users; SELECT id FROM users", dialect="sqlite",

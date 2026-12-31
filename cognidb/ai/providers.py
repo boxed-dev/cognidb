@@ -7,7 +7,7 @@ from collections.abc import Callable
 from typing import Any
 
 from ..config.settings import LLMConfig
-from ..core.exceptions import CogniDBError
+from ..core.exceptions import CogniDBError, ModelError
 
 
 class LLMProvider(ABC):
@@ -102,7 +102,7 @@ class OpenAIProvider(LLMProvider):
                 **self._request(prompt, system_prompt, max_tokens, temperature)
             )
         except Exception as e:
-            raise CogniDBError(f"{self.name} API error: {str(e)}") from e
+            raise ModelError(f"{self.name} API error: {str(e)}") from e
 
         choice = response.choices[0]
         if not choice.message.content:
@@ -136,7 +136,7 @@ class OpenAIProvider(LLMProvider):
                 if chunk.choices and chunk.choices[0].delta.content:
                     callback(chunk.choices[0].delta.content)
         except Exception as e:
-            raise CogniDBError(f"{self.name} streaming error: {str(e)}") from e
+            raise ModelError(f"{self.name} streaming error: {str(e)}") from e
 
 
 class AzureOpenAIProvider(OpenAIProvider):
@@ -204,7 +204,7 @@ class AnthropicProvider(LLMProvider):
         try:
             response = self.client.messages.create(**request)
         except Exception as e:
-            raise CogniDBError(f"Anthropic API error: {str(e)}") from e
+            raise ModelError(f"Anthropic API error: {str(e)}") from e
 
         # Thinking blocks can come before the text.
         content = "".join(b.text for b in response.content if b.type == "text")
@@ -289,7 +289,7 @@ class HuggingFaceProvider(LLMProvider):
                 }
             }
         except Exception as e:
-            raise CogniDBError(f"HuggingFace generation error: {str(e)}") from e
+            raise ModelError(f"HuggingFace generation error: {str(e)}") from e
     
     def _has_gpu(self) -> bool:
         """Check if GPU is available."""
@@ -392,7 +392,7 @@ class LocalProvider(LLMProvider):
                 }
             }
         except Exception as e:
-            raise CogniDBError(f"Local model generation error: {str(e)}") from e
+            raise ModelError(f"Local model generation error: {str(e)}") from e
     
     def _generate_transformers(self, prompt, system_prompt, max_tokens, temperature):
         """Generate using transformers."""
@@ -427,4 +427,4 @@ class LocalProvider(LLMProvider):
                 }
             }
         except Exception as e:
-            raise CogniDBError(f"Local model generation error: {str(e)}") from e
+            raise ModelError(f"Local model generation error: {str(e)}") from e

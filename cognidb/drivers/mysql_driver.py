@@ -51,6 +51,8 @@ class MySQLDriver(BaseDriver):
             # Each statement is its own transaction. Otherwise the first SELECT pins
             # a REPEATABLE READ snapshot and later ones never see new rows.
             'autocommit': True,
+            # Otherwise a hostile server could ask for files from this machine.
+            'allow_local_infile': False,
             'sql_mode': 'TRADITIONAL',
             'time_zone': '+00:00',
             'connection_timeout': self.config.get('connection_timeout', 10),

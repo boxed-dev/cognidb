@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from ..core.exceptions import (
+    CogniDBError,
     ExecutionError,
     IntentError,
     SecurityError,
@@ -278,7 +279,8 @@ class SecureQueryPipeline:
                 try:
                     explanation = self.generator.explain_query(sql_query, schema_ctx)
                 except Exception as e:
-                    explanation = f"(explanation unavailable: {e})"
+                    logger.warning("Explanation failed: %r", e)
+                    explanation = "(explanation unavailable)"
 
             self._audit(user_id, natural_language_query, sql_query, True, None, repairs > 0)
             return QueryResult(
@@ -295,11 +297,15 @@ class SecureQueryPipeline:
             )
         except Exception as e:
             self._audit(user_id, natural_language_query, sql_query, False, str(e), False)
+            message = str(e)
+            if not isinstance(e, (CogniDBError, ValueError)):
+                logger.warning("Query failed unexpectedly", exc_info=True)
+                message = "The query could not be completed; see the log for details"
             return QueryResult(
                 success=False,
                 query=natural_language_query,
                 sql=sql_query,
-                error=str(e),
+                error=message,
                 execution_ms=(time.perf_counter() - started) * 1000,
                 schema_strategy=schema_strategy,
             )
@@ -348,7 +354,9 @@ class SecureQueryPipeline:
                 raise _CannotRepair
             intent = repair(question, problem, schema_ctx, examples=self.few_shot_examples)
 
-        intent = resolve_intent(intent, self.schema, visible=visible)
+        # Against the caller's part of the schema only, so a hidden column gives the same
+        # answer as one that does not exist.
+        intent = resolve_intent(intent, visible, expand_star=visible != self.schema)
         check_complexity = getattr(self.validator, "check_complexity", None)
         if callable(check_complexity):
             ok, error = check_complexity(intent)
@@ -470,13 +478,14 @@ class SecureQueryPipeline:
             "mode": self.policy.mode.value,
             "repaired": repaired,
         }
+        # %r keeps a line break in an identifier from forging a second log line. The
+        # question itself may be personal, so it only goes to the audit file.
         logger.info(
-            "AUDIT user=%s success=%s mode=%s repaired=%s query=%s",
+            "AUDIT user=%r success=%s mode=%s repaired=%s",
             user_id,
             success,
             self.policy.mode.value,
             repaired,
-            str(nl)[:50],
         )
         if self.audit_path:
             try:

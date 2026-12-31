@@ -2,15 +2,27 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any
 
-from ..core.exceptions import IntentError, TranslationError
+from ..core.exceptions import CogniDBError, IntentError, ModelError, TranslationError
 from ..core.query_intent import QueryIntent
 from ..security.sanitizer import InputSanitizer
 from .intent_schema import UnanswerableError, intent_from_json
 from .llm_manager import LLMManager
 from .prompt_builder import PromptBuilder
+
+logger = logging.getLogger(__name__)
+
+
+def _reason(error: Exception) -> str:
+    """Why a model call failed, in words that are safe to show to an end user."""
+    if isinstance(error, CogniDBError) and not isinstance(error, ModelError):
+        return str(error)  # our own message, such as a spending limit
+    logger.warning("Model request failed: %r", error)
+    return "the language model request failed; see the log for details"
+
 
 _SQL_BLOCK_RE = re.compile(r"```(?:\w+)?[ \t]*\r?\n(.*?)```", re.DOTALL)
 
@@ -84,7 +96,7 @@ class QueryGenerator:
             return sql_query
             
         except Exception as e:
-            raise TranslationError(f"Failed to generate SQL: {str(e)}") from e
+            raise TranslationError(f"Failed to generate SQL: {_reason(e)}") from e
     
     def generate_intent(self,
                        natural_language_query: str,
@@ -126,7 +138,7 @@ class QueryGenerator:
         try:
             content = self.llm_manager.generate(prompt).content
         except Exception as e:
-            raise TranslationError(f"Failed to generate query intent: {e}") from e
+            raise TranslationError(f"Failed to generate query intent: {_reason(e)}") from e
         try:
             return intent_from_json(content)
         except UnanswerableError as e:
@@ -153,7 +165,7 @@ class QueryGenerator:
             response = self.llm_manager.generate(prompt)
             return response.content
         except Exception as e:
-            return f"Could not generate explanation: {str(e)}"
+            return f"Could not generate explanation: {_reason(e)}"
     
     def optimize_query(self,
                       sql_query: str,
@@ -181,7 +193,7 @@ class QueryGenerator:
         try:
             content = self.llm_manager.generate(prompt).content
         except Exception as e:
-            raise TranslationError(f"Could not optimize: {e}") from e
+            raise TranslationError(f"Could not optimize: {_reason(e)}") from e
 
         block = _SQL_BLOCK_RE.search(content)
         if not block:

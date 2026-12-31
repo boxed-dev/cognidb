@@ -14,6 +14,13 @@ Upgrading is strongly recommended if you use access control or `allow_dangerous_
   in comments that MySQL executes.
 - **Intent mode could run raw model-written SQL.** When a query failed, the repair attempt
   fell back to free-form SQL without `allow_dangerous_sql`. Repairs now stay in intent mode.
+- **System tables are out of reach.** A question that named `pg_catalog.pg_authid` or
+  `mysql.user` could return password hashes if the database role was allowed to read them.
+  The guard now refuses system schemas, server variables and introspection functions, and
+  intents can only use tables from the schema CogniDB read.
+- Answers no longer repeat the model provider's error text (it can quote key fragments and
+  account names), and a hidden column gives the same error as one that does not exist.
+- Application logs no longer contain questions, and user input cannot forge log lines.
 - **Per-table operations are enforced.** In write mode, a "read-only" user could delete.
 - **`row_filter` is refused instead of ignored.** It never filtered anything.
 - `max_rows_per_query` and `max_query_complexity` are enforced (default complexity is now 30).

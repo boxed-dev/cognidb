@@ -64,10 +64,8 @@ _DANGEROUS_FUNC_RE = re.compile(
     | get_lock | release_lock | release_all_locks | pg_(?:try_)?advisory_\w+
     | (?:master|source)_pos_wait | wait_for_executed_gtid_set
     | sys_exec | sys_eval | sys_get | sys_set | xp_\w+ | sp_\w+
-    | pg_terminate_backend | pg_cancel_backend | pg_reload_conf | pg_rotate_logfile
-    | pg_switch_wal | pg_promote | pg_notify | pg_export_snapshot | pg_stat_reset\w*
-    | pg_create_\w+ | pg_drop_\w+ | pg_copy_\w+ | pg_replication_\w+ | pg_logical_\w+
-    | pg_backup_\w+ | pg_wal_replay_\w+ | pg_log_\w+ | pg_signal_\w+
+    # Every other pg_* function administers or inspects the server.
+    | pg_(?!typeof$|size_pretty$)\w+ | current_setting | pragma_\w+
     )$""",
     re.VERBOSE,
 )
@@ -113,6 +111,15 @@ _EXECUTABLE_COMMENT_RE = re.compile(r"/\*\s*(?:M?!|\+)", re.IGNORECASE)
 # hidden in that gap would run without having been checked, so it is refused.
 _NESTED_COMMENT_RE = re.compile(r"/\*(?:(?!\*/).)*?/\*", re.DOTALL)
 _MYSQL_DOUBLE_DASH_RE = re.compile(r"--(?![\s\x00-\x1f]|$)")
+
+# Schemas holding password hashes, other sessions' queries and server settings. A
+# question never needs them, and a powerful database role could read them all.
+_SYSTEM_SCHEMAS = frozenset({
+    "information_schema", "mysql", "performance_schema", "sys", "ndbinfo",
+})
+_SYSTEM_TABLE_PREFIXES = {
+    "postgres": ("pg_",), "sqlite": ("sqlite_", "dbstat"), "mysql": (),
+}
 
 # Columns that exist without being declared, so no schema snapshot lists them.
 _PSEUDO_COLUMNS = frozenset({
@@ -550,13 +557,29 @@ def _parse(sql: str, dialect):
     try:
         parsed = sqlglot.parse(sql, read=dialect)
     except ParseError as e:
-        raise GuardError(f"Unparseable SQL rejected: {e}") from e
+        # Not str(e): that adds terminal colour codes and a copy of the statement.
+        reason = e.errors[0].get("description") if e.errors else "syntax error"
+        raise GuardError(f"Unparseable SQL rejected: {reason}") from e
     except Exception as e:  # tokenizer/other sqlglot errors — fail closed
         raise GuardError(f"SQL could not be parsed safely: {e}") from e
     statements = [s for s in parsed if s is not None]
     if not statements:
         raise GuardError("Empty statement is not allowed")
     return statements
+
+
+def _refuse_system_tables(
+    tables: list[TableRef], dialect: str | None, schema: Mapping[str, Any] | None
+) -> None:
+    prefixes = _SYSTEM_TABLE_PREFIXES.get(dialect or "", ("pg_", "sqlite_", "dbstat"))
+    known = {_fold(str(t)) for t in schema or {}}
+    for table in tables:
+        name, db = _fold(table.name), _fold(table.db)
+        if db in _SYSTEM_SCHEMAS or db.startswith("pg_") or (
+            # An application table may be called pg_notes; then the schema lists it.
+            name.startswith(prefixes) and not (name in known and not db)
+        ):
+            raise GuardError("System tables are not allowed")
 
 
 def _function_names(node: exp.Expression) -> Iterator[tuple[str, bool]]:
@@ -609,7 +632,11 @@ def _analyze_one(
     if operation not in allowed_operations:
         raise GuardError(f"Operation {operation} is not allowed")
 
+    if node.find(exp.SessionParameter):
+        raise GuardError("Server variables are not allowed")
+
     resolver = _Resolver(node, dialect, schema)
+    _refuse_system_tables(resolver.tables, dialect, schema)
     return GuardResult(
         operation=operation,
         tables=tuple(resolver.tables),
