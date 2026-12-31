@@ -108,6 +108,12 @@ _ACL_SAFE_FUNCS = frozenset("""
 # sqlglot included, sees a comment; /*+ ... */ hints can lift execution limits.
 _EXECUTABLE_COMMENT_RE = re.compile(r"/\*\s*(?:M?!|\+)", re.IGNORECASE)
 
+# Text that engines and parsers disagree is a comment. Postgres nests /* */ and the
+# others do not; MySQL only starts a -- comment before whitespace (`1--1` is 2). SQL
+# hidden in that gap would run without having been checked, so it is refused.
+_NESTED_COMMENT_RE = re.compile(r"/\*(?:(?!\*/).)*?/\*", re.DOTALL)
+_MYSQL_DOUBLE_DASH_RE = re.compile(r"--(?![\s\x00-\x1f]|$)")
+
 # Columns that exist without being declared, so no schema snapshot lists them.
 _PSEUDO_COLUMNS = frozenset({
     "rowid", "oid", "_rowid_", "ctid", "xmin", "xmax", "cmin", "cmax", "tableoid",
@@ -535,6 +541,10 @@ def _parse(sql: str, dialect):
     """Parse to a list of statements or raise GuardError (fail closed)."""
     if _EXECUTABLE_COMMENT_RE.search(sql):
         raise GuardError("Executable comments and optimizer hints are not allowed")
+    if _NESTED_COMMENT_RE.search(sql) or (
+        dialect in ("mysql", None) and _MYSQL_DOUBLE_DASH_RE.search(sql)
+    ):
+        raise GuardError("Ambiguous comment is not allowed")
     if dialect is not None and dialect not in _DIALECTS:
         raise GuardError(f"Unsupported dialect: {dialect!r}")
     try:

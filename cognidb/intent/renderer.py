@@ -242,6 +242,12 @@ class _Renderer:
             if not (intent.aggregations and _key(c) not in grouped
                     and (c.name == "*" or c.name.lower() in aggregated))
         ]
+        items = self._labelled(columns)
+        items.extend(self._aggregation(a) for a in intent.aggregations)
+        return ", ".join(items) if items else "*"
+
+    def _labelled(self, columns: list[Column]) -> list[str]:
+        """Render projected columns, naming those whose name would be lost or repeated."""
         names = [(c.alias or c.name).lower() for c in columns if not c.bucket]
         items = []
         for col in columns:
@@ -252,11 +258,10 @@ class _Renderer:
             elif alias is None and col.table and names.count(col.name.lower()) > 1:
                 # Rows are dicts: two columns called `id` would overwrite each other.
                 alias = f"{col.table.rsplit('.', 1)[-1]}_{col.name}"
-                if not _IDENT_RE.fullmatch(alias):
-                    alias = None
+            if alias and alias != col.alias and not _IDENT_RE.fullmatch(alias):
+                alias = None
             items.append(f"{expr} AS {self._alias(alias)}" if alias else expr)
-        items.extend(self._aggregation(a) for a in intent.aggregations)
-        return ", ".join(items) if items else "*"
+        return items
 
     def _count_projection(self) -> str:
         intent = self.intent
@@ -270,7 +275,7 @@ class _Renderer:
             count = f"COUNT({distinct}{self._column(counted[0])})"
         else:
             count = "COUNT(*)"
-        return ", ".join([self._column(c) for c in labels] + [count])
+        return ", ".join([*self._labelled(labels), f"{count} AS count"])
 
     def _alias(self, alias: str) -> str:
         if not _IDENT_RE.fullmatch(alias):

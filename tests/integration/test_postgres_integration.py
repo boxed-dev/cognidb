@@ -5,7 +5,7 @@ Skipped cleanly (no failure, no hang) unless a connection URL env var is set:
   COGNIDB_PG_URL / DATABASE_URL
   e.g. postgresql://postgres:postgres@localhost:5432/cognidb
 
-CI runs this under the ``postgres-integration`` job with a postgres:16 service.
+CI runs this under the ``database-integration`` job with a postgres:16 service.
 
 Covers, against a *real* Postgres:
   - connect / disconnect lifecycle
